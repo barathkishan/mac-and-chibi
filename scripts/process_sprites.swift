@@ -1,0 +1,751 @@
+#!/usr/bin/env swift
+
+import CoreGraphics
+import CoreText
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+// MARK: - Configuration & Mappings
+
+enum VerticalAlignment: String {
+    case bottom
+    case top
+    case center
+}
+
+struct QuadrantSpriteSpec {
+    let id: String
+    let col: Int // 0 = left, 1 = right
+    let row: Int // 0 = top, 1 = bottom
+    let alignment: VerticalAlignment
+}
+
+struct SheetSpec {
+    let name: String
+    let sourcePath: String
+    let quadrants: [QuadrantSpriteSpec]
+}
+
+struct RGBABuffer {
+    let width: Int
+    let height: Int
+    var pixels: [UInt8] // 4 bytes per pixel, top-down scanline order
+
+    func index(x: Int, y: Int) -> Int {
+        (y * width + x) * 4
+    }
+}
+
+struct CropBox {
+    let minX: Int
+    let minY: Int
+    let maxX: Int
+    let maxY: Int
+
+    var width: Int { maxX - minX + 1 }
+    var height: Int { maxY - minY + 1 }
+}
+
+private let sourceDir = "/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924"
+private let repoRoot = "/Users/bkayyy/.gemini/antigravity/scratch/mac-and-chibi"
+private let spritesOutputDir = "\(repoRoot)/Resources/Characters/luffy/sprites"
+private let iconOutputPath = "\(repoRoot)/Resources/Characters/luffy/straw_hat.png"
+private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet.png"
+
+private let sheetSpecs: [SheetSpec] = [
+    SheetSpec(
+        name: "sheet1",
+        sourcePath: "\(sourceDir)/luffy_chibi_2x2_sprites_1797370272903.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "idle_sit", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "walk_1", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "walk_2", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "nap", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+    SheetSpec(
+        name: "sheet2",
+        sourcePath: "\(sourceDir)/luffy_chibi_2x2_spritesheet_v2_1797370321844.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "hang_tired", col: 0, row: 0, alignment: .top),
+            QuadrantSpriteSpec(id: "full_belly", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "gear2", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "hot_fan", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+    SheetSpec(
+        name: "sheet3",
+        sourcePath: "\(sourceDir)/luffy_chibi_pixel_poses_1797370269476.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "perch_sit", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "catch_happy", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "gomu_grab", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "drag_dangle", col: 1, row: 1, alignment: .center),
+        ]
+    ),
+    SheetSpec(
+        name: "sheet4",
+        sourcePath: "\(sourceDir)/luffy_chibi_pixel_2x2_grid_1797370287944.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "peek_notch", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "shocked_loud", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "stretch_yawn", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "gear5_hype", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+]
+
+private let iconSourcePath = "\(sourceDir)/luffy_straw_hat_pixel_icon_1797370267535.jpg"
+
+// MARK: - CoreGraphics I/O Helpers
+
+private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+private let rgbaPremulBitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+func loadImageIntoRGBABuffer(path: String) throws -> RGBABuffer {
+    let url = URL(fileURLWithPath: path)
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw NSError(domain: "SpriteProcessor", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to load image at \(path)"
+        ])
+    }
+
+    let width = cgImage.width
+    let height = cgImage.height
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+
+    guard let ctx = CGContext(
+        data: &pixels,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: srgbColorSpace,
+        bitmapInfo: rgbaPremulBitmapInfo
+    ) else {
+        throw NSError(domain: "SpriteProcessor", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to create CGContext for \(path)"
+        ])
+    }
+
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return RGBABuffer(width: width, height: height, pixels: pixels)
+}
+
+func makeCGImage(from buffer: RGBABuffer) throws -> CGImage {
+    let data = Data(buffer.pixels)
+    guard let provider = CGDataProvider(data: data as CFData),
+          let image = CGImage(
+              width: buffer.width,
+              height: buffer.height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 32,
+              bytesPerRow: buffer.width * 4,
+              space: srgbColorSpace,
+              bitmapInfo: CGBitmapInfo(rawValue: rgbaPremulBitmapInfo),
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: true,
+              intent: .defaultIntent
+          ) else {
+        throw NSError(domain: "SpriteProcessor", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to create CGImage from RGBA buffer"
+        ])
+    }
+    return image
+}
+
+func writePNG(_ image: CGImage, to path: String) throws {
+    let url = URL(fileURLWithPath: path)
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    guard let dest = CGImageDestinationCreateWithURL(
+        url as CFURL,
+        UTType.png.identifier as CFString,
+        1,
+        nil
+    ) else {
+        throw NSError(domain: "SpriteProcessor", code: 4, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to create PNG destination at \(path)"
+        ])
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw NSError(domain: "SpriteProcessor", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to finalize PNG at \(path)"
+        ])
+    }
+}
+
+// MARK: - Chroma Keying, Island Removal, Edge Feather & Despill
+
+func isBorderFloodChroma(r: Int, g: Int, b: Int) -> Bool {
+    let maxRB = max(r, b)
+    let excess = g - maxRB
+    let ratio = Double(g) / Double(max(1, maxRB))
+    // Primary bright chroma green + slightly shadowed green inside narrow crevices (e.g., arm/hat gaps).
+    if g > 95 && ratio > 1.28 && excess > 35 { return true }
+    if g > 55 && ratio > 1.60 && excess > 25 { return true }
+    return false
+}
+
+func isStrongEnclosedChromaSeed(r: Int, g: Int, b: Int) -> Bool {
+    let maxRB = max(r, b)
+    return g > 110 && (g - maxRB) > 45 && Double(g) > Double(maxRB) * 1.35
+}
+
+func verifyCenterDividerIsClean(sheet: RGBABuffer, sheetName: String, inset: Int) {
+    let halfW = sheet.width / 2
+    let halfH = sheet.height / 2
+    for y in 0..<sheet.height {
+        for x in (halfW - inset)..<(halfW + inset) {
+            let idx = sheet.index(x: x, y: y)
+            let r = Int(sheet.pixels[idx]), g = Int(sheet.pixels[idx + 1]), b = Int(sheet.pixels[idx + 2])
+            if !isBorderFloodChroma(r: r, g: g, b: b) {
+                print("WARNING [\(sheetName)]: non-chroma pixel on vertical divider at (\(x),\(y)) rgb=(\(r),\(g),\(b))")
+            }
+        }
+    }
+    for y in (halfH - inset)..<(halfH + inset) {
+        for x in 0..<sheet.width {
+            let idx = sheet.index(x: x, y: y)
+            let r = Int(sheet.pixels[idx]), g = Int(sheet.pixels[idx + 1]), b = Int(sheet.pixels[idx + 2])
+            if !isBorderFloodChroma(r: r, g: g, b: b) {
+                print("WARNING [\(sheetName)]: non-chroma pixel on horizontal divider at (\(x),\(y)) rgb=(\(r),\(g),\(b))")
+            }
+        }
+    }
+}
+
+func extractSubBuffer(from source: RGBABuffer, x0: Int, y0: Int, width: Int, height: Int) -> RGBABuffer {
+    var out = [UInt8](repeating: 0, count: width * height * 4)
+    for y in 0..<height {
+        let srcOffset = source.index(x: x0, y: y0 + y)
+        let dstOffset = y * width * 4
+        out.replaceSubrange(dstOffset..<(dstOffset + width * 4), with: source.pixels[srcOffset..<(srcOffset + width * 4)])
+    }
+    return RGBABuffer(width: width, height: height, pixels: out)
+}
+
+func removeChromaBackgroundAndDespill(_ buffer: inout RGBABuffer) {
+    let w = buffer.width
+    let h = buffer.height
+    let total = w * h
+
+    var cleared = [Bool](repeating: false, count: total)
+    var queue = [Int]()
+    queue.reserveCapacity(total / 2)
+
+    func rgbAt(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+        let i = (y * w + x) * 4
+        return (Int(buffer.pixels[i]), Int(buffer.pixels[i + 1]), Int(buffer.pixels[i + 2]))
+    }
+
+    // 1. Seed 4-connected BFS from all 4 outer edges.
+    for x in 0..<w {
+        for y in [0, h - 1] {
+            let p = y * w + x
+            if !cleared[p] {
+                let (r, g, b) = rgbAt(x, y)
+                if isBorderFloodChroma(r: r, g: g, b: b) {
+                    cleared[p] = true
+                    queue.append(p)
+                }
+            }
+        }
+    }
+    for y in 0..<h {
+        for x in [0, w - 1] {
+            let p = y * w + x
+            if !cleared[p] {
+                let (r, g, b) = rgbAt(x, y)
+                if isBorderFloodChroma(r: r, g: g, b: b) {
+                    cleared[p] = true
+                    queue.append(p)
+                }
+            }
+        }
+    }
+
+    let dx4 = [-1, 1, 0, 0]
+    let dy4 = [0, 0, -1, 1]
+    var head = 0
+    while head < queue.count {
+        let cur = queue[head]
+        head += 1
+        let cx = cur % w
+        let cy = cur / w
+        for k in 0..<4 {
+            let nx = cx + dx4[k]
+            let ny = cy + dy4[k]
+            if nx >= 0, nx < w, ny >= 0, ny < h {
+                let n = ny * w + nx
+                if !cleared[n] {
+                    let (r, g, b) = rgbAt(nx, ny)
+                    if isBorderFloodChroma(r: r, g: g, b: b) {
+                        cleared[n] = true
+                        queue.append(n)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Clear enclosed chroma-green background pockets (between legs, under arms, hair curls).
+    for y in 0..<h {
+        for x in 0..<w {
+            let p = y * w + x
+            if !cleared[p] {
+                let (r, g, b) = rgbAt(x, y)
+                if isStrongEnclosedChromaSeed(r: r, g: g, b: b) {
+                    cleared[p] = true
+                    var islandQ = [p]
+                    var iHead = 0
+                    while iHead < islandQ.count {
+                        let cur = islandQ[iHead]
+                        iHead += 1
+                        let cx = cur % w
+                        let cy = cur / w
+                        for k in 0..<4 {
+                            let nx = cx + dx4[k]
+                            let ny = cy + dy4[k]
+                            if nx >= 0, nx < w, ny >= 0, ny < h {
+                                let n = ny * w + nx
+                                if !cleared[n] {
+                                    let (nr, ng, nb) = rgbAt(nx, ny)
+                                    if isBorderFloodChroma(r: nr, g: ng, b: nb) {
+                                        cleared[n] = true
+                                        islandQ.append(n)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Build 3px boundary distance ring around cleared pixels.
+    var dist = [UInt8](repeating: 255, count: total)
+    for p in 0..<total where cleared[p] {
+        dist[p] = 0
+    }
+    for ring: UInt8 in 1...3 {
+        let prevRing = ring - 1
+        for y in 0..<h {
+            for x in 0..<w {
+                let p = y * w + x
+                if dist[p] < ring { continue }
+                var touchesPrev = false
+                for dy in -1...1 where !touchesPrev {
+                    for dx in -1...1 {
+                        if dx == 0 && dy == 0 { continue }
+                        let nx = x + dx, ny = y + dy
+                        if nx >= 0, nx < w, ny >= 0, ny < h, dist[ny * w + nx] == prevRing {
+                            touchesPrev = true
+                            break
+                        }
+                    }
+                }
+                if touchesPrev {
+                    dist[p] = ring
+                }
+            }
+        }
+    }
+
+    // 4. Apply transparency, 1px edge alpha feathering, 3px green-channel despill, and premultiply.
+    for p in 0..<total {
+        let i = p * 4
+        if dist[p] == 0 {
+            buffer.pixels[i] = 0
+            buffer.pixels[i + 1] = 0
+            buffer.pixels[i + 2] = 0
+            buffer.pixels[i + 3] = 0
+            continue
+        }
+
+        let r = Int(buffer.pixels[i])
+        var g = Int(buffer.pixels[i + 1])
+        let b = Int(buffer.pixels[i + 2])
+        var a = 255
+
+        if dist[p] <= 3 {
+            let maxRB = max(r, b)
+            let excess = g - maxRB
+
+            // Despill green spill on 1-3px edge halo.
+            if g > maxRB {
+                g = maxRB
+            }
+
+            // 1px edge alpha feather on pixels carrying anti-aliased green bleed.
+            if dist[p] == 1 && excess > 6 {
+                let spillFraction = min(0.85, Double(excess) / 70.0)
+                a = max(32, Int(round((1.0 - spillFraction) * 255.0)))
+            }
+        }
+
+        // Convert to premultiplied sRGB RGBA for clean CoreGraphics compositing/scaling.
+        buffer.pixels[i] = UInt8((r * a + 127) / 255)
+        buffer.pixels[i + 1] = UInt8((g * a + 127) / 255)
+        buffer.pixels[i + 2] = UInt8((b * a + 127) / 255)
+        buffer.pixels[i + 3] = UInt8(a)
+    }
+}
+
+func tightBoundingBox(of buffer: RGBABuffer, alphaThreshold: UInt8 = 16) -> CropBox? {
+    var minX = buffer.width
+    var minY = buffer.height
+    var maxX = -1
+    var maxY = -1
+
+    for y in 0..<buffer.height {
+        for x in 0..<buffer.width {
+            let a = buffer.pixels[buffer.index(x: x, y: y) + 3]
+            if a > alphaThreshold {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+    }
+
+    guard maxX >= minX, maxY >= minY else { return nil }
+    return CropBox(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+}
+
+func renderAlignedCanvas(
+    croppedImage: CGImage,
+    canvasSize: Int,
+    maxContentSize: Int,
+    alignment: VerticalAlignment,
+    interpolation: CGInterpolationQuality
+) throws -> CGImage {
+    let cropW = Double(croppedImage.width)
+    let cropH = Double(croppedImage.height)
+    let scale = min(Double(maxContentSize) / cropW, Double(maxContentSize) / cropH)
+
+    let scaledW = min(Double(maxContentSize), round(cropW * scale))
+    let scaledH = min(Double(maxContentSize), round(cropH * scale))
+    let drawX = round((Double(canvasSize) - scaledW) * 0.5)
+    let drawY: Double
+    switch alignment {
+    case .bottom:
+        drawY = 0.0
+    case .top:
+        drawY = Double(canvasSize) - scaledH
+    case .center:
+        drawY = round((Double(canvasSize) - scaledH) * 0.5)
+    }
+
+    var outPixels = [UInt8](repeating: 0, count: canvasSize * canvasSize * 4)
+    guard let ctx = CGContext(
+        data: &outPixels,
+        width: canvasSize,
+        height: canvasSize,
+        bitsPerComponent: 8,
+        bytesPerRow: canvasSize * 4,
+        space: srgbColorSpace,
+        bitmapInfo: rgbaPremulBitmapInfo
+    ) else {
+        throw NSError(domain: "SpriteProcessor", code: 6, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to create output canvas CGContext"
+        ])
+    }
+
+    ctx.clear(CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize))
+    ctx.interpolationQuality = interpolation
+    ctx.setShouldAntialias(interpolation != .none)
+    ctx.draw(croppedImage, in: CGRect(x: drawX, y: drawY, width: scaledW, height: scaledH))
+
+    // Final post-scale despill on semi-transparent edge pixels to eliminate any resampling ringing tint.
+    for i in stride(from: 0, to: outPixels.count, by: 4) {
+        let a = outPixels[i + 3]
+        if a > 0 && a < 252 {
+            let maxRB = max(outPixels[i], outPixels[i + 2])
+            if outPixels[i + 1] > maxRB {
+                outPixels[i + 1] = maxRB
+            }
+        }
+    }
+
+    guard let finalImage = ctx.makeImage() else {
+        throw NSError(domain: "SpriteProcessor", code: 7, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to make output CGImage"
+        ])
+    }
+    return finalImage
+}
+
+// MARK: - QA Contact Sheet
+
+func drawCheckerboard(
+    in ctx: CGContext,
+    rect: CGRect,
+    squareSize: CGFloat,
+    darkPalette: Bool
+) {
+    let c1: CGColor
+    let c2: CGColor
+    if darkPalette {
+        c1 = CGColor(srgbRed: 0.14, green: 0.15, blue: 0.17, alpha: 1.0)
+        c2 = CGColor(srgbRed: 0.22, green: 0.24, blue: 0.27, alpha: 1.0)
+    } else {
+        c1 = CGColor(srgbRed: 0.86, green: 0.87, blue: 0.89, alpha: 1.0)
+        c2 = CGColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+    }
+
+    ctx.saveGState()
+    ctx.clip(to: rect)
+    let cols = Int(ceil(rect.width / squareSize))
+    let rows = Int(ceil(rect.height / squareSize))
+    for row in 0..<rows {
+        for col in 0..<cols {
+            ctx.setFillColor(((row + col) % 2 == 0) ? c1 : c2)
+            ctx.fill(CGRect(
+                x: rect.minX + CGFloat(col) * squareSize,
+                y: rect.minY + CGFloat(row) * squareSize,
+                width: squareSize,
+                height: squareSize
+            ))
+        }
+    }
+    ctx.restoreGState()
+}
+
+func drawLabel(_ text: String, in ctx: CGContext, x: CGFloat, y: CGFloat) {
+    let font = CTFontCreateWithName("Menlo-Bold" as CFString, 12.0, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
+            srgbRed: 0.94,
+            green: 0.95,
+            blue: 0.97,
+            alpha: 1.0
+        ),
+    ]
+    let attrString = NSAttributedString(string: text, attributes: attrs)
+    let line = CTLineCreateWithAttributedString(attrString)
+    ctx.saveGState()
+    ctx.textMatrix = .identity
+    ctx.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(line, ctx)
+    ctx.restoreGState()
+}
+
+func generateQAContactSheet(
+    items: [(label: String, image: CGImage)],
+    outputPath: String
+) throws {
+    let canvasW = 1280
+    let canvasH = 1280
+    let cols = 4
+    let rows = 5
+    let cellW = canvasW / cols // 320
+    let cellH = canvasH / rows // 256
+
+    var pixels = [UInt8](repeating: 0, count: canvasW * canvasH * 4)
+    guard let ctx = CGContext(
+        data: &pixels,
+        width: canvasW,
+        height: canvasH,
+        bitsPerComponent: 8,
+        bytesPerRow: canvasW * 4,
+        space: srgbColorSpace,
+        bitmapInfo: rgbaPremulBitmapInfo
+    ) else {
+        throw NSError(domain: "SpriteProcessor", code: 8, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to create QA sheet context"
+        ])
+    }
+
+    ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+
+    for (index, item) in items.enumerated() where index < cols * rows {
+        let col = index % cols
+        let rowFromTop = index / cols
+        // CGContext y=0 is bottom
+        let cellX = CGFloat(col * cellW)
+        let cellY = CGFloat(canvasH - (rowFromTop + 1) * cellH)
+        let cellRect = CGRect(x: cellX, y: cellY, width: CGFloat(cellW), height: CGFloat(cellH))
+
+        // Header bar (24px at top of cell)
+        let headerH: CGFloat = 24
+        let previewArea = CGRect(x: cellX, y: cellY, width: CGFloat(cellW), height: CGFloat(cellH) - headerH)
+        let halfW = previewArea.width * 0.5
+
+        drawCheckerboard(
+            in: ctx,
+            rect: CGRect(x: previewArea.minX, y: previewArea.minY, width: halfW, height: previewArea.height),
+            squareSize: 10,
+            darkPalette: true
+        )
+        drawCheckerboard(
+            in: ctx,
+            rect: CGRect(x: previewArea.minX + halfW, y: previewArea.minY, width: halfW, height: previewArea.height),
+            squareSize: 10,
+            darkPalette: false
+        )
+
+        // Header label bar
+        ctx.setFillColor(CGColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 1.0))
+        ctx.fill(CGRect(x: cellX, y: cellY + previewArea.height, width: CGFloat(cellW), height: headerH))
+        drawLabel(item.label, in: ctx, x: cellX + 8, y: cellY + previewArea.height + 6)
+
+        // Draw sprite frame guide & sprite centered in preview area
+        let frameSize: CGFloat = item.image.width <= 64 ? 192 : 224
+        let drawX = round(previewArea.midX - frameSize * 0.5)
+        let drawY = round(previewArea.midY - frameSize * 0.5)
+        let spriteRect = CGRect(x: drawX, y: drawY, width: frameSize, height: frameSize)
+
+        ctx.saveGState()
+        ctx.interpolationQuality = item.image.width <= 64 ? .none : .high
+        ctx.draw(item.image, in: spriteRect)
+        ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 0.45, blue: 0.25, alpha: 0.45))
+        ctx.setLineWidth(1.0)
+        ctx.stroke(spriteRect.insetBy(dx: 0.5, dy: 0.5))
+        ctx.restoreGState()
+
+        // Cell border
+        ctx.setStrokeColor(CGColor(srgbRed: 0.25, green: 0.27, blue: 0.32, alpha: 1.0))
+        ctx.setLineWidth(1.0)
+        ctx.stroke(cellRect.insetBy(dx: 0.5, dy: 0.5))
+    }
+
+    guard let qaImage = ctx.makeImage() else {
+        throw NSError(domain: "SpriteProcessor", code: 9, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to make QA sheet CGImage"
+        ])
+    }
+    try writePNG(qaImage, to: outputPath)
+}
+
+// MARK: - Main Execution
+
+func run() throws {
+    let inset = 4
+    var qaItems: [(label: String, image: CGImage)] = []
+    var writtenFiles: [(path: String, width: Int, height: Int, info: String)] = []
+
+    for sheetSpec in sheetSpecs {
+        let sheetBuf = try loadImageIntoRGBABuffer(path: sheetSpec.sourcePath)
+        verifyCenterDividerIsClean(sheet: sheetBuf, sheetName: sheetSpec.name, inset: inset)
+
+        let halfW = sheetBuf.width / 2
+        let halfH = sheetBuf.height / 2
+
+        for q in sheetSpec.quadrants {
+            let x0 = q.col == 0 ? 0 : halfW + inset
+            let x1 = q.col == 0 ? halfW - inset : sheetBuf.width
+            let y0 = q.row == 0 ? 0 : halfH + inset
+            let y1 = q.row == 0 ? halfH - inset : sheetBuf.height
+
+            var quadBuf = extractSubBuffer(from: sheetBuf, x0: x0, y0: y0, width: x1 - x0, height: y1 - y0)
+            removeChromaBackgroundAndDespill(&quadBuf)
+
+            guard let bbox = tightBoundingBox(of: quadBuf, alphaThreshold: 16) else {
+                throw NSError(domain: "SpriteProcessor", code: 10, userInfo: [
+                    NSLocalizedDescriptionKey: "Empty bounding box for \(q.id)"
+                ])
+            }
+
+            let croppedBuf = extractSubBuffer(
+                from: quadBuf,
+                x0: bbox.minX,
+                y0: bbox.minY,
+                width: bbox.width,
+                height: bbox.height
+            )
+            let croppedCG = try makeCGImage(from: croppedBuf)
+            let outputCG = try renderAlignedCanvas(
+                croppedImage: croppedCG,
+                canvasSize: 256,
+                maxContentSize: 232,
+                alignment: q.alignment,
+                interpolation: .high
+            )
+
+            let outPath = "\(spritesOutputDir)/\(q.id).png"
+            try writePNG(outputCG, to: outPath)
+
+            let label = "\(q.id) [\(q.alignment.rawValue)] \(bbox.width)x\(bbox.height)"
+            qaItems.append((label: label, image: outputCG))
+            writtenFiles.append((
+                path: outPath,
+                width: outputCG.width,
+                height: outputCG.height,
+                info: "crop=\(bbox.width)x\(bbox.height) align=\(q.alignment.rawValue)"
+            ))
+        }
+    }
+
+    // Process 64x64 Straw Hat menu bar icon
+    var iconBuf = try loadImageIntoRGBABuffer(path: iconSourcePath)
+    removeChromaBackgroundAndDespill(&iconBuf)
+    guard let iconBBox = tightBoundingBox(of: iconBuf, alphaThreshold: 16) else {
+        throw NSError(domain: "SpriteProcessor", code: 11, userInfo: [
+            NSLocalizedDescriptionKey: "Empty bounding box for straw_hat_icon"
+        ])
+    }
+    let croppedIconBuf = extractSubBuffer(
+        from: iconBuf,
+        x0: iconBBox.minX,
+        y0: iconBBox.minY,
+        width: iconBBox.width,
+        height: iconBBox.height
+    )
+    let croppedIconCG = try makeCGImage(from: croppedIconBuf)
+    let iconCG = try renderAlignedCanvas(
+        croppedImage: croppedIconCG,
+        canvasSize: 64,
+        maxContentSize: 58,
+        alignment: .center,
+        interpolation: .high
+    )
+    try writePNG(iconCG, to: iconOutputPath)
+    writtenFiles.append((
+        path: iconOutputPath,
+        width: iconCG.width,
+        height: iconCG.height,
+        info: "crop=\(iconBBox.width)x\(iconBBox.height) align=center"
+    ))
+
+    qaItems.append((label: "straw_hat_icon 64x64 (3x zoom)", image: iconCG))
+    // Add a 1:1 native-scale preview cell for straw_hat_icon in the bottom row too.
+    let iconNative256 = try renderAlignedCanvas(
+        croppedImage: iconCG,
+        canvasSize: 256,
+        maxContentSize: 64,
+        alignment: .center,
+        interpolation: .none
+    )
+    qaItems.append((label: "straw_hat_icon (1:1 inside 256)", image: iconNative256))
+
+    try generateQAContactSheet(items: qaItems, outputPath: qaSheetOutputPath)
+    writtenFiles.append((
+        path: qaSheetOutputPath,
+        width: 1280,
+        height: 1280,
+        info: "QA contact sheet (4x5)"
+    ))
+
+    print("Processed \(writtenFiles.count) PNG files:")
+    for file in writtenFiles {
+        print("  \(file.path) -> \(file.width)x\(file.height) (\(file.info))")
+    }
+}
+
+do {
+    try run()
+} catch {
+    fputs("Error: \(error.localizedDescription)\n", stderr)
+    exit(1)
+}

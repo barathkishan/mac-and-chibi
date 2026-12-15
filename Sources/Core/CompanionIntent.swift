@@ -1,0 +1,50 @@
+import Foundation
+import CoreGraphics
+
+/// Anchor position in the macOS menu bar for spatial reactions.
+public enum MenuBarAnchor: Sendable, Equatable {
+    case batteryIcon
+    case wifiIcon
+}
+
+/// Character-agnostic high-level intention emitted by a CompanionBrain.
+public enum CompanionIntent: Sendable, Equatable {
+    case idleSit
+    case walkTo(x: CGFloat)
+    case perchOnWindow(WindowInfo)
+    case nap
+    case wakeStartled
+    case fleeOffscreen
+    case peekBackIn
+    case stealthHide
+    case quietRespect
+    case warnLowBattery(anchor: MenuBarAnchor)
+    case warnCriticalBattery(anchor: MenuBarAnchor)
+    case relievedPowerConnected
+    case celebrateFullEnergy
+    case highLoadExertion
+    case overheated
+    case celebrateMilestone(rareHype: Bool)
+    case networkLost(anchor: MenuBarAnchor)
+    case audioDeviceConnected
+    case externalDeviceMounted
+    case vibeToMusic
+    case newDownloadArrived
+    case celebrateCleanup
+    case suggestBreak
+    case sleepyNightMood
+    case peekFromNotch
+    case remoteClipboardCaught
+    case perchOnSearchBar(CGRect)
+    case reactVolumeLoud
+    case reactVolumeMuted
+    case reactThemeFlash(isLight: Bool)
+    case reactAppCrashed
+    case greetWakeUp(isEarlyMorning: Bool)
+    case photobombPose
+    case reactCapsLockYelling
+    case teaseCursor(target: CGPoint)
+    case clipboardCaught
+    case doubleClickReact
+    case dangling
+}

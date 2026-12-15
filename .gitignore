@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+dist/
+DerivedData/
+*.xcuserstate
+.DS_Store
+scripts/raw_sheets/
+scripts/sprite_qa_sheet.png

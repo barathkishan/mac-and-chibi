@@ -1,0 +1,12 @@
+{
+  "id": "luffy",
+  "displayName": "Monkey D. Luffy",
+  "traversalStyle": "rubberSlingshot",
+  "personalityWeights": {
+    "energyDecayRate": 0.9,
+    "curiosityBias": 1.25,
+    "playfulnessBias": 1.35,
+    "napBias": 1.1
+  },
+  "menuBarIconName": "straw_hat"
+}

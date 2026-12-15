@@ -1,0 +1,427 @@
+import Foundation
+import XCTest
+@testable import MacAndChibiCore
+@testable import MacAndChibiEngine
+
+final class CharacterPackTests: XCTestCase {
+    private var tempDirectories: [URL] = []
+    private var defaultsSuites: [String] = []
+
+    override func tearDownWithError() throws {
+        let fm = FileManager.default
+        for dir in tempDirectories {
+            try? fm.removeItem(at: dir)
+        }
+        tempDirectories.removeAll()
+
+        for suite in defaultsSuites {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        defaultsSuites.removeAll()
+
+        try super.tearDownWithError()
+    }
+
+    private func makeTempDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacAndChibiTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        tempDirectories.append(url)
+        return url
+    }
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "com.macandchibi.tests.\(UUID().uuidString)"
+        defaultsSuites.append(suite)
+        return UserDefaults(suiteName: suite)!
+    }
+
+    func testLuffyCharacterPackResolvesManifestAndBubbles() throws {
+        let pack = LuffyCharacterPack()
+
+        XCTAssertEqual(pack.id, "luffy")
+        XCTAssertEqual(pack.displayName, "Monkey D. Luffy")
+        XCTAssertEqual(pack.traversalStyle, .rubberSlingshot)
+        XCTAssertEqual(
+            pack.personalityWeights,
+            PersonalityWeights(
+                energyDecayRate: 0.9,
+                curiosityBias: 1.25,
+                playfulnessBias: 1.35,
+                napBias: 1.1
+            )
+        )
+        XCTAssertEqual(pack.menuBarIconName, "straw_hat")
+        XCTAssertNotNil(pack.menuBarIconURL())
+
+        let bubblesURL = try XCTUnwrap(pack.defaultBubblesURL())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bubblesURL.path))
+        let data = try Data(contentsOf: bubblesURL)
+        let decoded = try JSONDecoder().decode([String: [String]].self, from: data)
+        XCTAssertEqual(decoded["warnLowBattery"], ["Hungry..."])
+        XCTAssertEqual(decoded["celebrateMilestoneRare"], ["Shishishi!! Gear 5!"])
+    }
+
+    func testLuffyCharacterPackResolvesAll16SpritePaths() throws {
+        let pack = LuffyCharacterPack()
+        XCTAssertEqual(CharacterSpriteID.allCases.count, 16)
+
+        for sprite in CharacterSpriteID.allCases {
+            let url = try XCTUnwrap(pack.spriteURL(for: sprite), "Missing URL for sprite \(sprite.rawValue)")
+            XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "sprites")
+            XCTAssertEqual(url.lastPathComponent, "\(sprite.rawValue).png")
+        }
+    }
+
+    func testLuffyCharacterPackResolvesAppBundleLayout() throws {
+        let tempDir = try makeTempDirectory()
+        let appURL = tempDir.appendingPathComponent("Mac & Chibi.app", isDirectory: true)
+        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let luffyDir = contentsURL.appendingPathComponent("Resources/Characters/luffy", isDirectory: true)
+        let spritesDir = luffyDir.appendingPathComponent("sprites", isDirectory: true)
+        try FileManager.default.createDirectory(at: spritesDir, withIntermediateDirectories: true)
+
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.macandchibi.testapp</string>
+            <key>CFBundleName</key>
+            <string>Mac &amp; Chibi</string>
+        </dict>
+        </plist>
+        """
+        try infoPlist.write(to: contentsURL.appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
+
+        let manifestJSON = """
+        {
+          "id": "luffy",
+          "displayName": "Bundled Luffy",
+          "traversalStyle": "rubberSlingshot",
+          "personalityWeights": {
+            "energyDecayRate": 0.9,
+            "curiosityBias": 1.25,
+            "playfulnessBias": 1.35,
+            "napBias": 1.1
+          }
+        }
+        """
+        try manifestJSON.write(to: luffyDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "{\"warnLowBattery\": [\"Bundled Hungry...\"]}".write(
+            to: luffyDir.appendingPathComponent("bubbles.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let dummyPNG = Data([0x89, 0x50, 0x4E, 0x47])
+        try dummyPNG.write(to: spritesDir.appendingPathComponent("idle_sit@2x.png"))
+
+        let bundle = try XCTUnwrap(Bundle(url: appURL))
+        let pack = LuffyCharacterPack(bundle: bundle)
+
+        XCTAssertEqual(pack.displayName, "Bundled Luffy")
+        XCTAssertEqual(pack.resourceDirectoryURL?.standardizedFileURL, luffyDir.standardizedFileURL)
+        XCTAssertEqual(pack.defaultBubblesURL()?.standardizedFileURL, luffyDir.appendingPathComponent("bubbles.json").standardizedFileURL)
+        XCTAssertEqual(pack.spriteURL(for: .idle_sit)?.lastPathComponent, "idle_sit@2x.png")
+    }
+
+    func testLuffyCharacterPackResolvesFallbackRootURL() throws {
+        let tempDir = try makeTempDirectory()
+        let customLuffyDir = tempDir.appendingPathComponent("Resources/Characters/luffy", isDirectory: true)
+        try FileManager.default.createDirectory(at: customLuffyDir, withIntermediateDirectories: true)
+
+        let manifestJSON = """
+        {
+          "id": "luffy",
+          "displayName": "Dev Checkout Luffy",
+          "traversalStyle": "rubberSlingshot",
+          "personalityWeights": {
+            "energyDecayRate": 0.9,
+            "curiosityBias": 1.25,
+            "playfulnessBias": 1.35,
+            "napBias": 1.1
+          }
+        }
+        """
+        try manifestJSON.write(to: customLuffyDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "{\"warnLowBattery\": [\"Checkout Hungry...\"]}".write(
+            to: customLuffyDir.appendingPathComponent("bubbles.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let pack = LuffyCharacterPack(fallbackRootURL: tempDir)
+        XCTAssertEqual(pack.displayName, "Dev Checkout Luffy")
+        XCTAssertEqual(pack.resourceDirectoryURL?.standardizedFileURL, customLuffyDir.standardizedFileURL)
+    }
+
+    func testLuffyCharacterPackMapsAllCompanionIntentsCleanly() throws {
+        let pack = LuffyCharacterPack()
+        let tempDir = try makeTempDirectory()
+        let store = BubbleConfigStore(
+            pack: pack,
+            overrideURL: tempDir.appendingPathComponent("bubbles.json"),
+            watchUserOverrides: false
+        )
+
+        let dummyWindow = WindowInfo(
+            windowID: 1,
+            ownerName: "Xcode",
+            appKitFrame: CGRect(x: 100, y: 100, width: 800, height: 600),
+            isFrontmost: true
+        )
+        let dummySearchBar = CGRect(x: 400, y: 500, width: 600, height: 60)
+
+        let allIntents: [CompanionIntent] = [
+            .idleSit,
+            .walkTo(x: 240),
+            .perchOnWindow(dummyWindow),
+            .nap,
+            .wakeStartled,
+            .fleeOffscreen,
+            .peekBackIn,
+            .stealthHide,
+            .quietRespect,
+            .warnLowBattery(anchor: .batteryIcon),
+            .warnCriticalBattery(anchor: .batteryIcon),
+            .relievedPowerConnected,
+            .celebrateFullEnergy,
+            .highLoadExertion,
+            .overheated,
+            .celebrateMilestone(rareHype: false),
+            .celebrateMilestone(rareHype: true),
+            .networkLost(anchor: .wifiIcon),
+            .audioDeviceConnected,
+            .externalDeviceMounted,
+            .vibeToMusic,
+            .newDownloadArrived,
+            .celebrateCleanup,
+            .suggestBreak,
+            .sleepyNightMood,
+            .peekFromNotch,
+            .remoteClipboardCaught,
+            .perchOnSearchBar(dummySearchBar),
+            .reactVolumeLoud,
+            .reactVolumeMuted,
+            .reactThemeFlash(isLight: true),
+            .reactThemeFlash(isLight: false),
+            .reactAppCrashed,
+            .greetWakeUp(isEarlyMorning: false),
+            .greetWakeUp(isEarlyMorning: true),
+            .photobombPose,
+            .reactCapsLockYelling,
+            .teaseCursor(target: CGPoint(x: 120, y: 200)),
+            .clipboardCaught,
+            .doubleClickReact,
+            .dangling
+        ]
+
+        for intent in allIntents {
+            let presentation = pack.presentation(for: intent)
+            XCTAssertNotNil(pack.spriteURL(for: presentation.primarySprite))
+            if let alt = presentation.alternateSprite {
+                XCTAssertNotNil(pack.spriteURL(for: alt))
+            }
+            if let bubbleKey = presentation.bubbleKey {
+                let resolvedPhrase = store.phrase(for: bubbleKey)
+                XCTAssertNotNil(resolvedPhrase, "Missing default bubble phrase for key '\(bubbleKey)'")
+                XCTAssertFalse(resolvedPhrase?.isEmpty ?? true)
+            }
+        }
+
+        // Verify Gear 2 + rare Gear 5 easter egg + key spatial/timing behaviors
+        XCTAssertEqual(
+            pack.presentation(for: .highLoadExertion),
+            IntentPresentation(
+                primarySprite: .gear2,
+                particle: .steam,
+                bubbleKey: "highLoadExertion"
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .celebrateMilestone(rareHype: false)),
+            IntentPresentation(
+                primarySprite: .catch_happy,
+                particle: .sparkles,
+                bubbleKey: "celebrateMilestone"
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .celebrateMilestone(rareHype: true)),
+            IntentPresentation(
+                primarySprite: .gear5_hype,
+                particle: .clouds,
+                bubbleKey: "celebrateMilestoneRare"
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .fleeOffscreen),
+            IntentPresentation(
+                primarySprite: .walk_2,
+                alternateSprite: .walk_1,
+                frameInterval: 0.10
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .vibeToMusic),
+            IntentPresentation(
+                primarySprite: .idle_sit,
+                alternateSprite: .walk_1,
+                frameInterval: 0.35,
+                particle: .musicNotes
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .warnCriticalBattery(anchor: .batteryIcon)),
+            IntentPresentation(
+                primarySprite: .hang_tired,
+                alternateSprite: .shocked_loud,
+                bubbleKey: "warnCriticalBattery",
+                usesRubberArm: true
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .reactThemeFlash(isLight: true)).bubbleKey,
+            "reactThemeFlashLight"
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .reactThemeFlash(isLight: false)).bubbleKey,
+            "reactThemeFlashDark"
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .greetWakeUp(isEarlyMorning: false)).bubbleKey,
+            "greetWakeUpDay"
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .greetWakeUp(isEarlyMorning: true)).bubbleKey,
+            "greetWakeUpEarly"
+        )
+    }
+
+    func testBubbleConfigStorePartialUserOverrideMergesWithoutLosingDefaults() throws {
+        let pack = LuffyCharacterPack()
+        let tempDir = try makeTempDirectory()
+        let overrideURL = tempDir.appendingPathComponent("bubbles.json")
+
+        let partialOverride = """
+        {
+          "warnCriticalBattery": ["BURGER! NOW!!"],
+          "doubleClick": ["GOMU GOMU!"],
+          "sleepyNightMood": []
+        }
+        """
+        try partialOverride.write(to: overrideURL, atomically: true, encoding: .utf8)
+
+        let store = BubbleConfigStore(
+            pack: pack,
+            overrideURL: overrideURL,
+            watchUserOverrides: false
+        )
+
+        // Overridden keys
+        XCTAssertEqual(store.phrase(for: "warnCriticalBattery"), "BURGER! NOW!!")
+        XCTAssertEqual(store.phrase(for: "doubleClick"), "GOMU GOMU!")
+        // Empty override explicitly silences key
+        XCTAssertNil(store.phrase(for: "sleepyNightMood"))
+
+        // Untouched bundled defaults remain intact
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Hungry...")
+        XCTAssertEqual(store.phrase(for: "celebrateFullEnergy"), "Fuwaaah! 100%!")
+        XCTAssertEqual(store.phrase(for: "highLoadExertion"), "Gear... Second!")
+        XCTAssertEqual(store.phrase(for: "celebrateMilestoneRare"), "Shishishi!! Gear 5!")
+        XCTAssertEqual(store.phrase(for: "reactThemeFlashDark"), "Much better!")
+
+        XCTAssertTrue(
+            BubbleConfigStore.defaultUserConfigURL().path
+                .hasSuffix("/Library/Application Support/MacAndChibi/bubbles.json")
+        )
+
+        // Edge cases
+        XCTAssertNil(store.phrase(for: nil))
+        XCTAssertNil(store.phrase(for: ""))
+        XCTAssertNil(store.phrase(for: "nonexistent_key"))
+
+        // Malformed JSON override preserves bundled defaults instead of crashing
+        try "{ not valid json".write(to: overrideURL, atomically: true, encoding: .utf8)
+        store.reload()
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Hungry...")
+        XCTAssertEqual(store.phrase(for: "warnCriticalBattery"), "MEAT! NOW!!")
+    }
+
+    func testBubbleConfigStoreEnsureEditableAndLiveReload() throws {
+        let pack = LuffyCharacterPack()
+        let tempDir = try makeTempDirectory()
+        let overrideURL = tempDir.appendingPathComponent("Nested/bubbles.json")
+
+        let atomicReloadExpectation = expectation(description: "Live-reloaded atomic edit")
+        let inPlaceReloadExpectation = expectation(description: "Live-reloaded in-place edit")
+        let store = BubbleConfigStore(
+            pack: pack,
+            overrideURL: overrideURL,
+            watchUserOverrides: true,
+            onReload: { merged in
+                if merged["warnLowBattery"] == ["Gimme snacks!"] {
+                    atomicReloadExpectation.fulfill()
+                } else if merged["warnLowBattery"] == ["Still hungry!"] {
+                    inPlaceReloadExpectation.fulfill()
+                }
+            }
+        )
+
+        let createdURL = store.ensureEditableUserConfigExists()
+        XCTAssertEqual(createdURL.standardizedFileURL, overrideURL.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: createdURL.path))
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Hungry...")
+
+        // Atomic write mimics macOS text editors replacing the file inode.
+        try "{\"warnLowBattery\": [\"Gimme snacks!\"]}".write(to: overrideURL, atomically: true, encoding: .utf8)
+        wait(for: [atomicReloadExpectation], timeout: 3.0)
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Gimme snacks!")
+        XCTAssertEqual(store.phrase(for: "celebrateFullEnergy"), "Fuwaaah! 100%!")
+
+        // Non-atomic in-place write after inode re-attachment.
+        try "{\"warnLowBattery\": [\"Still hungry!\"]}".write(to: overrideURL, atomically: false, encoding: .utf8)
+        wait(for: [inPlaceReloadExpectation], timeout: 3.0)
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Still hungry!")
+    }
+
+    func testCharacterRegistryDefaultsSelectionAndPersistence() throws {
+        let defaults = makeIsolatedDefaults()
+        let luffy = LuffyCharacterPack()
+        let zoro = MockCharacterPack(id: "zoro", displayName: "Roronoa Zoro", traversalStyle: .dashJump)
+
+        let registry = CharacterRegistry(packs: [luffy], userDefaults: defaults)
+        XCTAssertEqual(registry.activePack.id, "luffy")
+        XCTAssertEqual(registry.availablePacks.map(\.id), ["luffy"])
+
+        registry.register(zoro)
+        XCTAssertEqual(registry.availablePacks.map(\.id), ["luffy", "zoro"])
+
+        XCTAssertFalse(registry.selectPack(id: "nonexistent"))
+        XCTAssertEqual(registry.activePack.id, "luffy")
+
+        XCTAssertTrue(registry.selectPack(id: "zoro"))
+        XCTAssertEqual(registry.activePack.id, "zoro")
+
+        // Persisted choice survives creating a fresh CharacterRegistry instance
+        let restored = CharacterRegistry(packs: [luffy, zoro], userDefaults: defaults)
+        XCTAssertEqual(restored.activePack.id, "zoro")
+    }
+}
+
+private struct MockCharacterPack: CharacterPack {
+    let id: String
+    let displayName: String
+    let traversalStyle: TraversalStyle
+    var personalityWeights: PersonalityWeights { PersonalityWeights() }
+    var menuBarIconName: String { "katana" }
+
+    func presentation(for intent: CompanionIntent) -> IntentPresentation {
+        IntentPresentation(primarySprite: .idle_sit)
+    }
+
+    func spriteURL(for sprite: CharacterSpriteID) -> URL? { nil }
+    func defaultBubblesURL() -> URL? { nil }
+    func menuBarIconURL() -> URL? { nil }
+}
