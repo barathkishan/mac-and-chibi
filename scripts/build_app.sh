@@ -31,7 +31,8 @@ chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 cp -R "$ROOT_DIR/Resources/Characters" "$RESOURCES_DIR/Characters"
 
-echo "Ad-hoc signing $APP_BUNDLE..."
+echo "Stripping extended attributes and ad-hoc signing $APP_BUNDLE..."
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 

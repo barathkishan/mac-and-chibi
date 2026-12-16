@@ -21,6 +21,7 @@ public enum CompanionIntent: Sendable, Equatable {
     case sprintTo(x: CGFloat)
     case playfulEmote
     case wallJumpBounce(side: ScreenSide)
+    case wallClimb(side: ScreenSide)
     case wallCling(side: ScreenSide)
     case menuBarHangPlay(x: CGFloat)
     case rubberBounceHop(targetX: CGFloat)

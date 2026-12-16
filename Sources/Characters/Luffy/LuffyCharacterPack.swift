@@ -101,6 +101,15 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 particle: .none,
                 usesRubberArm: true
             )
+        case .wallClimb:
+            return IntentPresentation(
+                primarySprite: .wall_climb_0,
+                frames: [.wall_climb_0, .wall_climb_1],
+                frameInterval: 0.20,
+                particle: .none,
+                usesRubberArm: true,
+                speedCoupledFrames: true
+            )
         case .menuBarHangPlay:
             return IntentPresentation(
                 primarySprite: .monkey_hang_0,
@@ -118,9 +127,9 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             )
         case .playfulStretch:
             return IntentPresentation(
-                primarySprite: .rubber_stretch,
-                frames: [.rubber_stretch, .idle_hat_adjust, .idle_shadow_punch],
-                frameInterval: 0.46,
+                primarySprite: .rubber_punch_air,
+                frames: [.rubber_punch_air, .idle_shadow_punch, .somersault_joy, .idle_hat_adjust],
+                frameInterval: 0.36,
                 particle: .none
             )
         case .thrown:
@@ -376,6 +385,7 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 frames: [.tease_windup, .gomu_grab],
                 frameInterval: 0.18,
                 particle: .boopPop,
+                bubbleKey: "teaseCursor",
                 usesRubberArm: true,
                 loopAnimation: false
             )

@@ -12,6 +12,7 @@ public final class PetOverlayController {
     public var onUserEvent: ((MacEvent) -> Void)?
     public var onBeforePasteboardWrite: (() -> Void)?
     public var onThrowSettled: ((CGPoint) -> Void)?
+    public var onCursorAttentionChanged: ((Bool) -> Void)?
     public private(set) var isHiddenByUser: Bool = false
 
     // MARK: - Windows & Views
@@ -41,6 +42,7 @@ public final class PetOverlayController {
     private var cursorLingerAnchor: CGPoint?
     private var hasFiredCursorLingerForVisit: Bool = false
     private var cursorAwayElapsed: TimeInterval = 0
+    private var lastReportedCursorAttention: Bool = false
 
     // MARK: - Init
 
@@ -280,6 +282,10 @@ public final class PetOverlayController {
             return (0.11, 0.89)
         case .rubber_stretch:
             return (0.0, 0.90)
+        case .wall_climb_0, .wall_climb_1, .somersault_joy:
+            return (0.08, 0.90)
+        case .rubber_punch_air:
+            return (0.0, 0.92)
         case .fall_straight:
             return (0.07, 0.93)
         case .air_tumble:
@@ -336,6 +342,9 @@ public final class PetOverlayController {
         }
         if physics.isWallClinging {
             return .wall_cling
+        }
+        if physics.isWallClimbing {
+            return Int(physics.climbDistance / 20) % 2 == 0 ? .wall_climb_0 : .wall_climb_1
         }
         if physics.isMenuBarPlayHanging {
             let index = Int(animationElapsed / 0.36) % 2
@@ -434,6 +443,8 @@ public final class PetOverlayController {
             return .shocked_loud
         case .wall_cling:
             return .drag_dangle
+        case .wall_climb_0, .wall_climb_1:
+            return .wall_cling
         case .air_tumble, .fall_straight:
             return .drag_dangle
         case .drop_ready:
@@ -442,11 +453,13 @@ public final class PetOverlayController {
             return .idle_sit
         case .jump_up:
             return .catch_happy
+        case .somersault_joy:
+            return .jump_up
         case .phone_look_up:
             return .peek_notch
         case .phone_leap_catch, .phone_victory:
             return .catch_happy
-        case .tease_windup, .rubber_stretch:
+        case .tease_windup, .rubber_stretch, .rubber_punch_air:
             return .gomu_grab
         case .idle_stand, .idle_blink, .idle_hat_adjust, .idle_shadow_punch:
             return .idle_sit
@@ -478,6 +491,12 @@ public final class PetOverlayController {
         return image
     }
 
+    private func setCursorAttentionReported(_ active: Bool) {
+        guard lastReportedCursorAttention != active else { return }
+        lastReportedCursorAttention = active
+        onCursorAttentionChanged?(active)
+    }
+
     private func resetGlobalCursorLinger() {
         cursorLingerElapsed = 0
         cursorLingerAnchor = nil
@@ -485,6 +504,7 @@ public final class PetOverlayController {
         cursorAwayElapsed = 0
         physics.isCursorAttentionBraking = false
         physics.cursorAttentionTargetX = nil
+        setCursorAttentionReported(false)
     }
 
     private func updateGlobalCursorLinger(dt: TimeInterval, mouseLocation: CGPoint) {
@@ -495,17 +515,23 @@ public final class PetOverlayController {
             isTeasingCursor = false
         }
 
-        let isValid = !isHiddenByUser
-            && !physics.isHiddenOffscreen
-            && !physics.isDragging
-            && !physics.isThrown
-            && !latestWorld.isDeepWorkTyping
-            && !latestWorld.isFullScreenActive
-            && !latestWorld.isScreenSharingActive
-            && !isTeasingCursor
+        let isHardResetRequired = isHiddenByUser
+            || physics.isHiddenOffscreen
+            || physics.isDragging
+            || latestWorld.isDeepWorkTyping
+            || latestWorld.isFullScreenActive
+            || latestWorld.isScreenSharingActive
+            || isTeasingCursor
 
-        guard isValid else {
+        guard !isHardResetRequired else {
             resetGlobalCursorLinger()
+            return
+        }
+
+        if physics.isThrown {
+            physics.isCursorAttentionBraking = false
+            physics.cursorAttentionTargetX = nil
+            setCursorAttentionReported(false)
             return
         }
 
@@ -514,17 +540,17 @@ public final class PetOverlayController {
             y: physics.position.y + physics.characterSize * 0.5
         )
         let dist = hypot(mouseLocation.x - luffyCenter.x, mouseLocation.y - luffyCenter.y)
-        let engageRadius = max(95, physics.characterSize * 1.45)
-        let sustainRadius = max(155, physics.characterSize * 2.25)
+        let engageRadius = max(115, physics.characterSize * 1.65)
+        let sustainRadius = max(180, physics.characterSize * 2.50)
 
         if dist <= engageRadius || (cursorLingerElapsed > 0 && dist <= sustainRadius) {
             cursorAwayElapsed = 0
 
             if let anchor = cursorLingerAnchor {
                 let anchorDelta = hypot(mouseLocation.x - anchor.x, mouseLocation.y - anchor.y)
-                if anchorDelta <= 65 || dist <= engageRadius {
+                if anchorDelta <= 75 || dist <= engageRadius {
                     cursorLingerElapsed += dt
-                    if anchorDelta > 65 {
+                    if anchorDelta > 75 {
                         cursorLingerAnchor = mouseLocation
                     }
                 } else {
@@ -537,31 +563,35 @@ public final class PetOverlayController {
             }
 
             if hasFiredCursorLingerForVisit {
-                if cursorLingerElapsed >= 6.5 {
+                if cursorLingerElapsed >= 4.8 {
                     cursorLingerElapsed = 0
                     cursorLingerAnchor = mouseLocation
                     hasFiredCursorLingerForVisit = false
                 }
                 physics.isCursorAttentionBraking = false
                 physics.cursorAttentionTargetX = nil
+                setCursorAttentionReported(false)
                 return
             }
 
-            if cursorLingerElapsed >= 1.80 {
+            if cursorLingerElapsed >= 1.40 {
                 hasFiredCursorLingerForVisit = true
                 physics.isCursorAttentionBraking = false
                 physics.cursorAttentionTargetX = nil
+                setCursorAttentionReported(false)
                 onUserEvent?(.userHoverLingered)
-            } else if cursorLingerElapsed >= 0.40 {
+            } else if cursorLingerElapsed >= 0.15 {
                 physics.isCursorAttentionBraking = true
                 physics.cursorAttentionTargetX = mouseLocation.x
+                setCursorAttentionReported(true)
             } else {
                 physics.isCursorAttentionBraking = false
                 physics.cursorAttentionTargetX = nil
+                setCursorAttentionReported(false)
             }
         } else {
             cursorAwayElapsed += dt
-            if cursorAwayElapsed >= 0.30 {
+            if cursorAwayElapsed >= 0.35 {
                 resetGlobalCursorLinger()
             }
         }
@@ -582,6 +612,7 @@ public final class PetOverlayController {
             self.hasFiredCursorLingerForVisit = true
             self.physics.isCursorAttentionBraking = false
             self.physics.cursorAttentionTargetX = nil
+            self.setCursorAttentionReported(false)
             self.onUserEvent?(.userHoverLingered)
         }
         petCanvasView.onDragStarted = { [weak self] in

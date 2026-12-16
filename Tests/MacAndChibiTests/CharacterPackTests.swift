@@ -64,9 +64,9 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(decoded["celebrateMilestoneRare"], ["Shishishi!! Gear 5!"])
     }
 
-    func testLuffyCharacterPackResolvesAll56SpritePaths() throws {
+    func testLuffyCharacterPackResolvesAll60SpritePaths() throws {
         let pack = LuffyCharacterPack()
-        XCTAssertEqual(CharacterSpriteID.allCases.count, 56)
+        XCTAssertEqual(CharacterSpriteID.allCases.count, 60)
 
         for sprite in CharacterSpriteID.allCases {
             let url = try XCTUnwrap(pack.spriteURL(for: sprite), "Missing URL for sprite \(sprite.rawValue)")
@@ -182,6 +182,7 @@ final class CharacterPackTests: XCTestCase {
             .sprintTo(x: 640),
             .playfulEmote,
             .wallJumpBounce(side: .left),
+            .wallClimb(side: .left),
             .wallCling(side: .right),
             .menuBarHangPlay(x: 420),
             .rubberBounceHop(targetX: 600),
@@ -279,6 +280,13 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(wallBounce.particle, .none)
         XCTAssertNil(wallBounce.bubbleKey)
 
+        let wallClimb = pack.presentation(for: .wallClimb(side: .left))
+        XCTAssertEqual(wallClimb.frames, [.wall_climb_0, .wall_climb_1])
+        XCTAssertTrue(wallClimb.usesRubberArm)
+        XCTAssertTrue(wallClimb.speedCoupledFrames)
+        XCTAssertEqual(wallClimb.particle, .none)
+        XCTAssertNil(wallClimb.bubbleKey)
+
         let wallCling = pack.presentation(for: .wallCling(side: .right))
         XCTAssertEqual(wallCling.frames, [.wall_cling])
         XCTAssertTrue(wallCling.usesRubberArm)
@@ -297,7 +305,7 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertNil(rubberHop.bubbleKey)
 
         let playfulStretch = pack.presentation(for: .playfulStretch)
-        XCTAssertEqual(playfulStretch.frames, [.rubber_stretch, .idle_hat_adjust, .idle_shadow_punch])
+        XCTAssertEqual(playfulStretch.frames, [.rubber_punch_air, .idle_shadow_punch, .somersault_joy, .idle_hat_adjust])
         XCTAssertEqual(playfulStretch.particle, .none)
         XCTAssertNil(playfulStretch.bubbleKey)
 
@@ -339,6 +347,7 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertFalse(tease.loopAnimation)
         XCTAssertTrue(tease.usesRubberArm)
         XCTAssertEqual(tease.particle, .boopPop)
+        XCTAssertEqual(tease.bubbleKey, "teaseCursor")
 
         // Verify Gear 2 + rare Gear 5 easter egg + key spatial/timing behaviors
         XCTAssertEqual(

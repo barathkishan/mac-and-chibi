@@ -55,7 +55,7 @@ private let repoRoot = URL(fileURLWithPath: #filePath)
     .path
 private let spritesOutputDir = "\(repoRoot)/Resources/Characters/luffy/sprites"
 private let iconOutputPath = "\(repoRoot)/Resources/Characters/luffy/straw_hat.png"
-private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet_v4.png"
+private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet_v5.png"
 
 private let sheetSpecs: [SheetSpec] = [
     SheetSpec(
@@ -196,6 +196,16 @@ private let sheetSpecs: [SheetSpec] = [
             QuadrantSpriteSpec(id: "monkey_hang_1", col: 1, row: 0, alignment: .top, targetHeight: 224),
             QuadrantSpriteSpec(id: "wall_cling", col: 0, row: 1, alignment: .center, targetHeight: 204),
             QuadrantSpriteSpec(id: "rubber_stretch", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_wall_climb_v5",
+        sourcePath: "\(sourceDir)/luffy_wall_climb_v5_1797421486997.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "wall_climb_0", col: 0, row: 0, alignment: .center, targetHeight: 210),
+            QuadrantSpriteSpec(id: "wall_climb_1", col: 1, row: 0, alignment: .center, targetHeight: 210),
+            QuadrantSpriteSpec(id: "rubber_punch_air", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "somersault_joy", col: 1, row: 1, alignment: .center, targetHeight: 196),
         ]
     ),
 ]

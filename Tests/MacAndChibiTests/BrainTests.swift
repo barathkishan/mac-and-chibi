@@ -399,7 +399,7 @@ final class BrainTests: XCTestCase {
         let notchWorld = WorldState(screen: notchScreen)
 
         var sawNotchPeek = false
-        for sec in stride(from: 0.0, through: 90.0, by: 4.0) {
+        for sec in stride(from: 0.0, through: 180.0, by: 4.0) {
             if notchBrain.tick(world: notchWorld, now: t(sec)) == .peekFromNotch {
                 sawNotchPeek = true
                 break
@@ -503,10 +503,10 @@ final class BrainTests: XCTestCase {
         let brain = makeBrain()
         let world = WorldState(mouseLocation: CGPoint(x: 250, y: 150))
 
-        // Hover tease has 10s cooldown
+        // Hover tease has 4.5s cooldown so re-hovering feels snappy
         XCTAssertNotNil(brain.notifyUserInteraction(.userHoverLingered, world: world, now: t(0)))
-        XCTAssertNil(brain.notifyUserInteraction(.userHoverLingered, world: world, now: t(5)))
-        XCTAssertNotNil(brain.notifyUserInteraction(.userHoverLingered, world: world, now: t(10.1)))
+        XCTAssertNil(brain.notifyUserInteraction(.userHoverLingered, world: world, now: t(3.5)))
+        XCTAssertNotNil(brain.notifyUserInteraction(.userHoverLingered, world: world, now: t(4.6)))
 
         // Downloads burst anti-spam cooldown (12s)
         XCTAssertEqual(
@@ -1075,13 +1075,42 @@ final class BrainTests: XCTestCase {
 
         let expectedV4: [BehaviorCategory] = [
             .wallJumpBounce,
+            .wallClimb,
             .wallCling,
             .menuBarHangPlay,
             .rubberBounceHop,
             .playfulStretch
         ]
         for category in expectedV4 {
-            XCTAssertTrue(observed.contains(category), "Expected autonomous v4 repertoire to include \(category); observed=\(observed)")
+            XCTAssertTrue(observed.contains(category), "Expected autonomous v5 repertoire to include \(category); observed=\(observed)")
+        }
+    }
+
+    func testUserHoveringNearbyHoldsAutonomousIntentSteady() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 822),
+            playableFrame: CGRect(x: 0, y: 40, width: 1440, height: 822),
+            notchRect: CGRect(x: 616, y: 862, width: 208, height: 38),
+            isMenuBarVisible: true
+        )
+        let world = WorldState(screen: screen)
+        let brain = makeBrain(
+            weights: PersonalityWeights(acrobaticsBias: 2.0, impulsivenessBias: 2.0),
+            drives: BrainDrives(energy: 0.95, curiosity: 0.9, playfulness: 0.9, focusRespect: 0.05, sleepiness: 0.05),
+            seed: 314
+        )
+
+        // Start a hover hold before autonomous movement runs off to the menu bar or walls
+        brain.isUserHoveringNearby = true
+        for sec in stride(from: 0.0, through: 15.0, by: 1.0) {
+            let intent = brain.tick(world: world, now: t(sec))
+            switch intent {
+            case .wallJumpBounce, .wallClimb, .wallCling, .menuBarHangPlay, .peekFromNotch, .perchOnWindow:
+                XCTFail("While user is hovering nearby, companion must not leap away to \(intent)")
+            default:
+                break
+            }
         }
     }
 }

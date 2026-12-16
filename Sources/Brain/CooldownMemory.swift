@@ -11,6 +11,7 @@ public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case sprintTo
     case playfulEmote
     case wallJumpBounce
+    case wallClimb
     case wallCling
     case menuBarHangPlay
     case rubberBounceHop
@@ -64,6 +65,7 @@ public extension CompanionIntent {
         case .sprintTo: return .sprintTo
         case .playfulEmote: return .playfulEmote
         case .wallJumpBounce: return .wallJumpBounce
+        case .wallClimb: return .wallClimb
         case .wallCling: return .wallCling
         case .menuBarHangPlay: return .menuBarHangPlay
         case .rubberBounceHop: return .rubberBounceHop

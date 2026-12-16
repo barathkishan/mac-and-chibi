@@ -59,6 +59,10 @@ public enum CharacterSpriteID: String, CaseIterable, Sendable, Codable {
     case monkey_hang_1
     case wall_cling
     case rubber_stretch
+    case wall_climb_0
+    case wall_climb_1
+    case rubber_punch_air
+    case somersault_joy
 }
 
 /// Visual-only ambient particles rendered around the character.

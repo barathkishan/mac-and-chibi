@@ -148,6 +148,13 @@ public struct ThrowVelocityTracker: Sendable {
         return peak.speed >= 120 && hypot(endVel.dx, endVel.dy) >= 60
     }
 
+    public func isFastAbruptFlick() -> Bool {
+        guard lastMotionTime > 0 else { return false }
+        let endVel = windowedVelocity(endingAt: lastMotionTime, window: 0.055)
+        let peak = peakRecentSpeed(endingAt: lastMotionTime, lookback: 0.12)
+        return peak.speed >= 300 && hypot(endVel.dx, endVel.dy) >= 180
+    }
+
     public func computeReleaseVelocity(releaseTime: CFTimeInterval, pauseTolerance: TimeInterval = 0.22) -> CGVector {
         guard releaseTime.isFinite,
               lastMotionTime > 0,
@@ -290,8 +297,6 @@ public final class PetCanvasView: NSView {
     private var isDraggingSession: Bool = false
     private var lastDragTarget: CGPoint = .zero
     private var velocityTracker = ThrowVelocityTracker()
-    private var maxDragStage: Int = 0
-    private var maxDragPressure: Float = 0
     private var autoReleasedCurrentDrag: Bool = false
 
     private static let dragThreshold: CGFloat = 4.0
@@ -504,8 +509,6 @@ public final class PetCanvasView: NSView {
         cancelHoverTracking()
         isDraggingSession = false
         velocityTracker.reset()
-        maxDragStage = event.stage
-        maxDragPressure = event.pressure
         autoReleasedCurrentDrag = false
         mouseDownScreenPoint = NSEvent.mouseLocation
 
@@ -523,9 +526,6 @@ public final class PetCanvasView: NSView {
         if autoReleasedCurrentDrag {
             return
         }
-
-        maxDragStage = max(maxDragStage, event.stage)
-        maxDragPressure = max(maxDragPressure, event.pressure)
 
         let current = NSEvent.mouseLocation
         let now = CACurrentMediaTime()
@@ -571,26 +571,19 @@ public final class PetCanvasView: NSView {
         guard isDraggingSession,
               !autoReleasedCurrentDrag,
               Self.isTrackpadGestureDragEnabled(),
-              maxDragStage == 0,
               velocityTracker.lastMotionTime > 0 else {
             return
         }
-
         let silence = now - velocityTracker.lastMotionTime
-        if silence >= 0.070 && velocityTracker.isAbruptFlickRelease() {
+        if silence >= 0.125 && velocityTracker.isFastAbruptFlick() {
             let vel = velocityTracker.computeReleaseVelocity(
                 releaseTime: velocityTracker.lastMotionTime,
-                pauseTolerance: 0.25
+                pauseTolerance: 0.30
             )
             isDraggingSession = false
             autoReleasedCurrentDrag = true
             velocityTracker.reset()
             onDragEnded?(lastDragTarget, vel)
-        } else if silence >= 0.28 && maxDragPressure <= 0.001 {
-            isDraggingSession = false
-            autoReleasedCurrentDrag = true
-            velocityTracker.reset()
-            onDragEnded?(lastDragTarget, .zero)
         }
     }
 
@@ -609,7 +602,7 @@ public final class PetCanvasView: NSView {
                 x: current.x - dragOffsetFromBottomCenter.x,
                 y: current.y - dragOffsetFromBottomCenter.y
             )
-            let pauseTolerance: TimeInterval = (Self.isTrackpadGestureDragEnabled() && maxDragStage == 0) ? 1.25 : 0.22
+            let pauseTolerance: TimeInterval = Self.isTrackpadGestureDragEnabled() ? 1.25 : 0.22
             let releaseVelocity = velocityTracker.computeReleaseVelocity(
                 releaseTime: now,
                 pauseTolerance: pauseTolerance

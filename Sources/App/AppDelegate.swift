@@ -113,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.perceptionEngine.ignoreNextClipboardChange()
         }
 
+        overlayController.onCursorAttentionChanged = { [weak self] isActive in
+            self?.brain.isUserHoveringNearby = isActive
+        }
+
         overlayController.onUserEvent = { [weak self] event in
             guard let self else { return }
             let now = Date()
