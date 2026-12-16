@@ -251,6 +251,19 @@ public final class UtilityCompanionBrain: CompanionBrain {
             }
             memory.networkLostOverride = nil
         }
+
+        // S23: Leaving search bar cleanly resets autonomous dwell for immediate transition
+        if previous?.searchBarFrame != nil && current.searchBarFrame == nil {
+            activeAutonomousDwell = nil
+        }
+
+        // S29: Toggling Caps Lock off clears override and cooldown immediately so re-enabling reacts at once
+        if !current.isCapsLockOn {
+            if previous?.isCapsLockOn == true {
+                memory.clearCooldown(for: .reactCapsLockYelling)
+            }
+            memory.capsLockOverride = nil
+        }
     }
 
     private func processEvents(_ events: [MacEvent], world: WorldState, now: Date) {
@@ -503,7 +516,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
             }
         }
 
-        if let searchFrame = world.searchBarFrame {
+        if let searchFrame = world.searchBarFrame, searchFrame.width > 0, searchFrame.height > 0 {
             activeAutonomousDwell = nil
             return .perchOnSearchBar(searchFrame)
         }
@@ -530,10 +543,10 @@ public final class UtilityCompanionBrain: CompanionBrain {
             return muted.intent
         }
 
-        if let caps = memory.capsLockOverride, caps.isActive(at: now) {
+        if world.isCapsLockOn, let caps = memory.capsLockOverride, caps.isActive(at: now) {
             return caps.intent
         }
-        if world.isCapsLockOn && world.capsLockTypingSeconds >= 1.5
+        if world.isCapsLockOn && world.capsLockTypingSeconds >= 0.8
             && !memory.isOnCooldown(.reactCapsLockYelling, at: now) {
             activeAutonomousDwell = nil
             let override = TimedIntentOverride(
@@ -630,13 +643,18 @@ public final class UtilityCompanionBrain: CompanionBrain {
 
     private struct AutonomousDwell {
         var intent: CompanionIntent
+        let startedAt: Date
         let expiresAt: Date
     }
 
     private func resolveAutonomousIntent(world: WorldState, now: Date) -> CompanionIntent {
-        if let current = activeAutonomousDwell, now < current.expiresAt {
+        if let current = activeAutonomousDwell, now >= current.startedAt, now < current.expiresAt {
             if let validated = validateActiveDwell(current.intent, world: world) {
-                activeAutonomousDwell = AutonomousDwell(intent: validated, expiresAt: current.expiresAt)
+                activeAutonomousDwell = AutonomousDwell(
+                    intent: validated,
+                    startedAt: current.startedAt,
+                    expiresAt: current.expiresAt
+                )
                 return validated
             }
         }
@@ -645,6 +663,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         let dwellSeconds = nextDwellDuration(for: chosen)
         activeAutonomousDwell = AutonomousDwell(
             intent: chosen,
+            startedAt: now,
             expiresAt: now.addingTimeInterval(dwellSeconds)
         )
 
@@ -995,7 +1014,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         static let volumeLoudCooldown: TimeInterval = 45.0
         static let volumeMutedDuration: TimeInterval = 2.5
         static let capsLockDuration: TimeInterval = 3.2
-        static let capsLockCooldown: TimeInterval = 30.0
+        static let capsLockCooldown: TimeInterval = 25.0
         static let networkLostDuration: TimeInterval = 6.0
         static let networkLostCooldown: TimeInterval = 60.0
 

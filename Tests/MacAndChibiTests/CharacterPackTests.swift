@@ -62,9 +62,9 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(decoded["celebrateMilestoneRare"], ["Shishishi!! Gear 5!"])
     }
 
-    func testLuffyCharacterPackResolvesAll40SpritePaths() throws {
+    func testLuffyCharacterPackResolvesAll52SpritePaths() throws {
         let pack = LuffyCharacterPack()
-        XCTAssertEqual(CharacterSpriteID.allCases.count, 40)
+        XCTAssertEqual(CharacterSpriteID.allCases.count, 52)
 
         for sprite in CharacterSpriteID.allCases {
             let url = try XCTUnwrap(pack.spriteURL(for: sprite), "Missing URL for sprite \(sprite.rawValue)")
@@ -238,19 +238,23 @@ final class CharacterPackTests: XCTestCase {
             }
         }
 
-        // Verify v2 multi-frame presentations, flags, and particles
+        // Verify v3 multi-frame presentations, flags, and particles
         let idle = pack.presentation(for: .idleSit)
         XCTAssertEqual(idle.frames, [.idle_stand, .idle_stand, .idle_stand, .idle_stand, .idle_blink])
         XCTAssertEqual(idle.frameInterval, 0.7)
 
+        let walk = pack.presentation(for: .walkTo(x: 240))
+        XCTAssertEqual(walk.frames, [.stroll_0, .stroll_1, .stroll_2, .stroll_3])
+        XCTAssertTrue(walk.speedCoupledFrames)
+
         let stroll = pack.presentation(for: .strollTo(x: 320))
-        XCTAssertEqual(stroll.frames, [.walk_1, .walk_a, .walk_2, .walk_b])
+        XCTAssertEqual(stroll.frames, [.stroll_0, .stroll_1, .stroll_2, .stroll_3])
         XCTAssertTrue(stroll.speedCoupledFrames)
 
         let sprint = pack.presentation(for: .sprintTo(x: 640))
         XCTAssertEqual(sprint.frames, [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5])
         XCTAssertTrue(sprint.speedCoupledFrames)
-        XCTAssertEqual(sprint.particle, .dustPuff)
+        XCTAssertEqual(sprint.particle, .none)
 
         let emote = pack.presentation(for: .playfulEmote)
         XCTAssertEqual(emote.frames, [.idle_hat_adjust, .idle_shadow_punch, .idle_stand])
@@ -261,9 +265,26 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(thrown.particle, .impactBurst)
 
         let notch = pack.presentation(for: .peekFromNotch)
-        XCTAssertEqual(notch.frames, [.notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3])
-        XCTAssertEqual(notch.frameInterval, 0.55)
+        XCTAssertEqual(notch.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])
+        XCTAssertEqual(notch.frameInterval, 0.65)
         XCTAssertTrue(notch.isUpsideDownNotch)
+
+        let peekBack = pack.presentation(for: .peekBackIn)
+        XCTAssertEqual(peekBack.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])
+        XCTAssertEqual(peekBack.frameInterval, 0.65)
+        XCTAssertTrue(peekBack.isUpsideDownNotch)
+
+        let searchPerch = pack.presentation(for: .perchOnSearchBar(dummySearchBar))
+        XCTAssertEqual(searchPerch.frames, [.search_hang_0, .search_hang_1])
+        XCTAssertEqual(searchPerch.frameInterval, 0.85)
+        XCTAssertTrue(searchPerch.usesRubberArm)
+
+        let clipboardCaught = pack.presentation(for: .clipboardCaught)
+        XCTAssertEqual(clipboardCaught.frames, [.drop_ready, .phone_leap_catch, .phone_victory])
+        XCTAssertEqual(clipboardCaught.frameInterval, 0.30)
+        XCTAssertFalse(clipboardCaught.loopAnimation)
+        XCTAssertEqual(clipboardCaught.particle, .sparkles)
+        XCTAssertEqual(clipboardCaught.bubbleKey, "clipboardCaught")
 
         let remoteClipboard = pack.presentation(for: .remoteClipboardCaught)
         XCTAssertEqual(remoteClipboard.frames, [.phone_look_up, .phone_leap_catch, .phone_victory])
@@ -317,7 +338,7 @@ final class CharacterPackTests: XCTestCase {
                 primarySprite: .run_0,
                 frames: [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5],
                 frameInterval: 0.09,
-                particle: .dustPuff,
+                particle: .none,
                 speedCoupledFrames: true
             )
         )

@@ -65,6 +65,14 @@ public final class PetCanvasView: NSView {
         }
     }
 
+    public var isTopAnchored: Bool = false {
+        didSet {
+            if isTopAnchored != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
     public private(set) var isDragHoveringContent: Bool = false
 
     // MARK: - Callbacks
@@ -75,13 +83,15 @@ public final class PetCanvasView: NSView {
     public var onDragStarted: (() -> Void)?
     public var onDragMoved: ((CGPoint) -> Void)?
     public var onDragEnded: ((CGPoint, CGVector) -> Void)?
+    public var onDragHoverChanged: ((Bool) -> Void)?
     public var onBeforePasteboardWrite: (() -> Void)?
     public var onContentDroppedToClipboard: (() -> Void)?
 
     // MARK: - Interaction Tracking
 
-    private struct DragSample {
-        let point: CGPoint
+    private struct VelocitySample {
+        let velocity: CGVector
+        let speed: CGFloat
         let time: CFTimeInterval
     }
 
@@ -91,13 +101,19 @@ public final class PetCanvasView: NSView {
     private var mouseDownScreenPoint: CGPoint = .zero
     private var dragOffsetFromBottomCenter: CGPoint = .zero
     private var isDraggingSession: Bool = false
-    private var dragHistory: [DragSample] = []
+    private var lastDragTarget: CGPoint = .zero
+    private var lastDragEventTime: CFTimeInterval = 0
+    private var lastMotionTime: CFTimeInterval = 0
+    private var emaVelocity: CGVector = .zero
+    private var recentVelocitySamples: [VelocitySample] = []
 
     private static let hoverDwellDuration: TimeInterval = 1.5
     private static let dragThreshold: CGFloat = 4.0
-    private static let maxDragSamples: Int = 6
-    private static let velocityWindowSeconds: TimeInterval = 0.11
-    private static let maxThrowVelocity: CGFloat = 2200.0
+    private static let peakVelocityWindowSeconds: TimeInterval = 0.14
+    private static let stationaryPauseThreshold: TimeInterval = 0.18
+    private static let flickBoostThreshold: CGFloat = 200.0
+    private static let flickBoostMultiplier: CGFloat = 1.25
+    private static let maxThrowVelocity: CGFloat = 2400.0
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif"
     ]
@@ -161,11 +177,18 @@ public final class PetCanvasView: NSView {
         context.shouldAntialias = false
 
         if let image {
-            let drawRect = aspectFitBottomAnchoredRect(for: image.size, inside: spriteBounds)
+            let drawRect = isTopAnchored
+                ? aspectFitTopAnchoredRect(for: image.size, inside: spriteBounds)
+                : aspectFitBottomAnchoredRect(for: image.size, inside: spriteBounds)
             let isMidAirRotation = abs(rotationRadians) > 0.18
-            let pivot = isMidAirRotation
-                ? CGPoint(x: drawRect.midX, y: drawRect.midY)
-                : CGPoint(x: drawRect.midX, y: drawRect.minY)
+            let pivot: CGPoint
+            if isMidAirRotation {
+                pivot = CGPoint(x: drawRect.midX, y: drawRect.midY)
+            } else if isTopAnchored {
+                pivot = CGPoint(x: drawRect.midX, y: drawRect.maxY)
+            } else {
+                pivot = CGPoint(x: drawRect.midX, y: drawRect.minY)
+            }
             let flipX: CGFloat = facingRight ? 1.0 : -1.0
 
             let transform = NSAffineTransform()
@@ -197,6 +220,16 @@ public final class PetCanvasView: NSView {
         let height = round(imageSize.height * scale)
         let x = round(box.midX - width * 0.5)
         let y = box.minY
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    private func aspectFitTopAnchoredRect(for imageSize: NSSize, inside box: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else { return box }
+        let scale = min(box.width / imageSize.width, box.height / imageSize.height)
+        let width = round(imageSize.width * scale)
+        let height = round(imageSize.height * scale)
+        let x = round(box.midX - width * 0.5)
+        let y = box.maxY - height
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
@@ -298,7 +331,10 @@ public final class PetCanvasView: NSView {
     public override func mouseDown(with event: NSEvent) {
         cancelHoverTracking()
         isDraggingSession = false
-        dragHistory.removeAll(keepingCapacity: true)
+        emaVelocity = .zero
+        recentVelocitySamples.removeAll(keepingCapacity: true)
+        lastMotionTime = 0
+        lastDragEventTime = CACurrentMediaTime()
         mouseDownScreenPoint = NSEvent.mouseLocation
 
         let bottomCenter = currentWindowBottomCenter()
@@ -306,6 +342,7 @@ public final class PetCanvasView: NSView {
             x: mouseDownScreenPoint.x - bottomCenter.x,
             y: mouseDownScreenPoint.y - bottomCenter.y
         )
+        lastDragTarget = bottomCenter
         // Intentionally do nothing on single mouseDown!
     }
 
@@ -328,12 +365,38 @@ public final class PetCanvasView: NSView {
                 x: mouseDownScreenPoint.x - dragOffsetFromBottomCenter.x,
                 y: mouseDownScreenPoint.y - dragOffsetFromBottomCenter.y
             )
-            recordDragSample(point: startTarget, time: now)
+            lastDragTarget = startTarget
+            lastDragEventTime = now
+            lastMotionTime = now
+            emaVelocity = .zero
+            recentVelocitySamples.removeAll(keepingCapacity: true)
             onDragStarted?()
         }
 
         if isDraggingSession {
-            recordDragSample(point: target, time: now)
+            let dx = target.x - lastDragTarget.x
+            let dy = target.y - lastDragTarget.y
+            let dt = now - lastDragEventTime
+
+            if hypot(dx, dy) > 0.5 && dt >= 0.002 {
+                let instantVX = dx / CGFloat(dt)
+                let instantVY = dy / CGFloat(dt)
+                emaVelocity = CGVector(
+                    dx: 0.30 * emaVelocity.dx + 0.70 * instantVX,
+                    dy: 0.30 * emaVelocity.dy + 0.70 * instantVY
+                )
+                lastMotionTime = now
+                lastDragTarget = target
+                lastDragEventTime = now
+
+                let emaSpeed = hypot(emaVelocity.dx, emaVelocity.dy)
+                recentVelocitySamples.append(
+                    VelocitySample(velocity: emaVelocity, speed: emaSpeed, time: now)
+                )
+                let cutoff = now - Self.peakVelocityWindowSeconds
+                recentVelocitySamples.removeAll { $0.time < cutoff }
+            }
+
             onDragMoved?(target)
         }
     }
@@ -347,13 +410,15 @@ public final class PetCanvasView: NSView {
                 x: current.x - dragOffsetFromBottomCenter.x,
                 y: current.y - dragOffsetFromBottomCenter.y
             )
-            let releaseVelocity = computeReleaseVelocity(releasePoint: target, releaseTime: now)
-            dragHistory.removeAll(keepingCapacity: true)
+            let releaseVelocity = computeReleaseVelocity(releaseTime: now)
+            recentVelocitySamples.removeAll(keepingCapacity: true)
+            emaVelocity = .zero
             onDragEnded?(target, releaseVelocity)
             return
         }
 
-        dragHistory.removeAll(keepingCapacity: true)
+        recentVelocitySamples.removeAll(keepingCapacity: true)
+        emaVelocity = .zero
 
         if event.clickCount == 2 {
             onDoubleClicked?()
@@ -363,43 +428,38 @@ public final class PetCanvasView: NSView {
         // Strict guardrail: clickCount == 1 with no drag does NOTHING and never steals focus.
     }
 
-    private func recordDragSample(point: CGPoint, time: CFTimeInterval) {
-        dragHistory.append(DragSample(point: point, time: time))
-        if dragHistory.count > Self.maxDragSamples {
-            dragHistory.removeFirst(dragHistory.count - Self.maxDragSamples)
-        }
-    }
-
-    private func computeReleaseVelocity(releasePoint: CGPoint, releaseTime: CFTimeInterval) -> CGVector {
-        guard let latest = dragHistory.last else { return .zero }
-
-        // If the user paused movement before releasing, treat as a gentle drop rather than a stale fling.
-        if releaseTime - latest.time > 0.12 {
+    private func computeReleaseVelocity(releaseTime: CFTimeInterval) -> CGVector {
+        // Ignore stationary trackpad lift pauses up to 0.18s; only zero if paused > 0.18s.
+        guard lastMotionTime > 0, (releaseTime - lastMotionTime) <= Self.stationaryPauseThreshold else {
             return .zero
         }
 
-        let endSample = DragSample(point: releasePoint, time: releaseTime)
-        let windowCutoff = releaseTime - Self.velocityWindowSeconds
-        let earlier = dragHistory.first(where: { $0.time >= windowCutoff && (releaseTime - $0.time) >= 0.008 })
-            ?? dragHistory.first(where: { (releaseTime - $0.time) >= 0.008 })
-            ?? latest
+        let cutoff = releaseTime - Self.peakVelocityWindowSeconds
+        let recent = recentVelocitySamples.filter { $0.time >= cutoff }
 
-        let dt = releaseTime - earlier.time
-        guard dt >= 0.004 else {
-            // Fallback to difference between oldest and newest buffered samples if mouseUp coincided with last drag.
-            guard dragHistory.count >= 2, let first = dragHistory.first else {
-                return .zero
+        var chosen = emaVelocity
+        let currentSpeed = hypot(chosen.dx, chosen.dy)
+        if let peakSample = recent.max(by: { $0.speed < $1.speed }), peakSample.speed > currentSpeed {
+            if currentSpeed > 10 {
+                let dot = chosen.dx * peakSample.velocity.dx + chosen.dy * peakSample.velocity.dy
+                if dot > 0 {
+                    let scale = peakSample.speed / currentSpeed
+                    chosen = CGVector(dx: chosen.dx * scale, dy: chosen.dy * scale)
+                }
+            } else {
+                chosen = peakSample.velocity
             }
-            let spanDT = latest.time - first.time
-            guard spanDT >= 0.004 else { return .zero }
-            let rawVX = (latest.point.x - first.point.x) / CGFloat(spanDT)
-            let rawVY = (latest.point.y - first.point.y) / CGFloat(spanDT)
-            return clampVelocity(CGVector(dx: rawVX, dy: rawVY))
         }
 
-        let rawVX = (endSample.point.x - earlier.point.x) / CGFloat(dt)
-        let rawVY = (endSample.point.y - earlier.point.y) / CGFloat(dt)
-        return clampVelocity(CGVector(dx: rawVX, dy: rawVY))
+        let speed = hypot(chosen.dx, chosen.dy)
+        if speed > Self.flickBoostThreshold {
+            chosen = CGVector(
+                dx: chosen.dx * Self.flickBoostMultiplier,
+                dy: chosen.dy * Self.flickBoostMultiplier
+            )
+        }
+
+        return clampVelocity(chosen)
     }
 
     private func clampVelocity(_ v: CGVector) -> CGVector {
@@ -425,8 +485,7 @@ public final class PetCanvasView: NSView {
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard canAcceptDrag(sender.draggingPasteboard) else { return [] }
-        isDragHoveringContent = true
-        needsDisplay = true
+        setDragHovering(true)
         return .copy
     }
 
@@ -435,18 +494,15 @@ public final class PetCanvasView: NSView {
     }
 
     public override func draggingExited(_ sender: NSDraggingInfo?) {
-        isDragHoveringContent = false
-        needsDisplay = true
+        setDragHovering(false)
     }
 
     public override func draggingEnded(_ sender: NSDraggingInfo) {
-        isDragHoveringContent = false
-        needsDisplay = true
+        setDragHovering(false)
     }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        isDragHoveringContent = false
-        needsDisplay = true
+        setDragHovering(false)
 
         let pasteboard = sender.draggingPasteboard
         guard copyPasteboardPayloadToGeneralClipboard(pasteboard) else {
@@ -455,6 +511,12 @@ public final class PetCanvasView: NSView {
 
         onContentDroppedToClipboard?()
         return true
+    }
+
+    private func setDragHovering(_ hovering: Bool) {
+        isDragHoveringContent = hovering
+        needsDisplay = true
+        onDragHoverChanged?(hovering)
     }
 
     private func canAcceptDrag(_ pasteboard: NSPasteboard) -> Bool {

@@ -243,6 +243,18 @@ private final class EffectsCanvasView: NSView {
     private var spawnAccumulator: TimeInterval = 0
     private var lastEffectsDirtyRect: CGRect = .null
     private var previousParticleKind: ParticleKind = .none
+    private var previousAnchorX: CGFloat?
+
+    // Drag-hover anticipation & drop-completed shockwave state
+    private var isDragHoveringContent: Bool = false
+    private var dragHoverAnchor: CGPoint = .zero
+    private var wasDragHoveringContent: Bool = false
+    private var isClipboardCaughtActive: Bool = false
+    private var lastClipboardIntentElapsed: TimeInterval = 0
+    private var isDropShockwaveActive: Bool = false
+    private var dropShockwaveAge: TimeInterval = 0
+    private var dropShockwaveCenter: CGPoint = .zero
+    private var dropShockwaveMaxRadius: CGFloat = 68
 
     // Incoming phone parcel arc state
     private var isParcelActive: Bool = false
@@ -253,6 +265,7 @@ private final class EffectsCanvasView: NSView {
     private var parcelEndPoint: CGPoint = .zero
 
     private static let parcelArcDuration: TimeInterval = 0.45
+    private static let dropShockwaveDuration: TimeInterval = 0.55
 
     private static let skinColor = NSColor(calibratedRed: 0.957, green: 0.745, blue: 0.588, alpha: 1.0)
     private static let outlineColor = NSColor(calibratedRed: 0.176, green: 0.110, blue: 0.078, alpha: 1.0)
@@ -286,7 +299,9 @@ private final class EffectsCanvasView: NSView {
         rubberArmLocalEnd: CGPoint?,
         isHidden: Bool,
         triggersIncomingParcelArc: Bool,
-        intentElapsed: TimeInterval
+        intentElapsed: TimeInterval,
+        isDragHoveringContent: Bool,
+        isClipboardCaughtSignal: Bool
     ) {
         self.animationTime += max(0, dt)
         self.characterSize = characterSize
@@ -297,11 +312,30 @@ private final class EffectsCanvasView: NSView {
             particles.removeAll(keepingCapacity: true)
             spawnAccumulator = 0
             previousParticleKind = .none
+            previousAnchorX = nil
             isParcelActive = false
             parcelElapsed = 0
             lastCallerIntentElapsed = 0
             hasParcelBurst = false
+            self.isDragHoveringContent = false
+            wasDragHoveringContent = false
+            isClipboardCaughtActive = false
+            lastClipboardIntentElapsed = 0
+            isDropShockwaveActive = false
+            dropShockwaveAge = 0
         } else {
+            self.isDragHoveringContent = isDragHoveringContent
+            self.dragHoverAnchor = characterLocalBottomCenter
+
+            updateDropShockwave(
+                dt: dt,
+                isDragHoveringContent: isDragHoveringContent,
+                isClipboardCaughtSignal: isClipboardCaughtSignal,
+                particleKind: particleKind,
+                intentElapsed: intentElapsed,
+                characterLocalBottomCenter: characterLocalBottomCenter,
+                characterSize: characterSize
+            )
             updateIncomingParcelArc(
                 dt: dt,
                 active: triggersIncomingParcelArc,
@@ -316,6 +350,7 @@ private final class EffectsCanvasView: NSView {
                 rubberArmEnd: rubberArmLocalEnd,
                 size: characterSize
             )
+            previousAnchorX = characterLocalBottomCenter.x
         }
 
         let currentRect = computeActiveEffectsBounds()
@@ -331,6 +366,63 @@ private final class EffectsCanvasView: NSView {
 
         if !dirtyRect.isNull && !dirtyRect.isEmpty {
             setNeedsDisplay(dirtyRect)
+        }
+    }
+
+    private func updateDropShockwave(
+        dt: TimeInterval,
+        isDragHoveringContent: Bool,
+        isClipboardCaughtSignal: Bool,
+        particleKind: ParticleKind,
+        intentElapsed: TimeInterval,
+        characterLocalBottomCenter: CGPoint,
+        characterSize: CGFloat
+    ) {
+        let dropReleasedIntoCatch = wasDragHoveringContent
+            && !isDragHoveringContent
+            && (particleKind == .sparkles || isClipboardCaughtSignal)
+        let restartedClipboardIntent = isClipboardCaughtSignal
+            && (!isClipboardCaughtActive || (intentElapsed > 0 && intentElapsed + 0.05 < lastClipboardIntentElapsed))
+
+        if dropReleasedIntoCatch || restartedClipboardIntent {
+            let center = CGPoint(
+                x: characterLocalBottomCenter.x,
+                y: characterLocalBottomCenter.y + characterSize * 0.5
+            )
+            isDropShockwaveActive = true
+            dropShockwaveAge = 0
+            dropShockwaveCenter = center
+            dropShockwaveMaxRadius = max(56, characterSize * 1.18)
+            spawnClipboardCatchBurst(at: center, size: characterSize)
+        } else if isDropShockwaveActive {
+            dropShockwaveAge += max(0, dt)
+            if dropShockwaveAge >= Self.dropShockwaveDuration {
+                isDropShockwaveActive = false
+            }
+        }
+
+        wasDragHoveringContent = isDragHoveringContent
+        isClipboardCaughtActive = isClipboardCaughtSignal
+        lastClipboardIntentElapsed = intentElapsed
+    }
+
+    private func spawnClipboardCatchBurst(at center: CGPoint, size: CGFloat) {
+        let count = 14
+        for i in 0..<count {
+            let angle = (CGFloat(i) / CGFloat(count)) * (.pi * 2) + CGFloat.random(in: -0.14...0.14)
+            let speed = CGFloat.random(in: 62...114)
+            particles.append(
+                EffectParticle(
+                    kind: .sparkles,
+                    position: center,
+                    velocity: CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed),
+                    age: 0,
+                    lifetime: Double.random(in: 0.45...0.68),
+                    baseSize: max(8.5, size * 0.18),
+                    phase: CGFloat.random(in: 0...6.28),
+                    glyph: ""
+                )
+            )
         }
     }
 
@@ -418,7 +510,7 @@ private final class EffectsCanvasView: NSView {
             } else if p.kind == .musicNotes {
                 p.velocity.dx = sin(CGFloat(p.age) * 5.0 + p.phase) * 22
             } else if p.kind == .dustPuff {
-                let drag = max(0, 1.0 - CGFloat(dt) * 2.5)
+                let drag = max(0, 1.0 - CGFloat(dt) * 4.0)
                 p.velocity.dx *= drag
                 p.phase += CGFloat(dt) * 5.0
             } else if p.kind == .impactBurst || p.kind == .boopPop {
@@ -464,7 +556,7 @@ private final class EffectsCanvasView: NSView {
         case .clouds:
             spawnInterval = 0.25
         case .dustPuff:
-            spawnInterval = 0.11
+            spawnInterval = 0.09
         case .impactBurst:
             spawnInterval = 0.22
         case .boopPop:
@@ -574,20 +666,25 @@ private final class EffectsCanvasView: NSView {
                 glyph: ""
             )
         case .dustPuff:
-            let side: CGFloat = Bool.random() ? 1 : -1
+            let kickDir: CGFloat
+            if let prevX = previousAnchorX, abs(anchor.x - prevX) > 0.35 {
+                kickDir = (anchor.x - prevX) > 0 ? -1 : 1
+            } else {
+                kickDir = Bool.random() ? 1 : -1
+            }
             return EffectParticle(
                 kind: .dustPuff,
                 position: CGPoint(
-                    x: anchor.x + side * CGFloat.random(in: size * 0.08 ... size * 0.26),
-                    y: anchor.y + size * CGFloat.random(in: 0.04...0.16)
+                    x: anchor.x + kickDir * CGFloat.random(in: size * 0.10 ... size * 0.24),
+                    y: anchor.y + size * CGFloat.random(in: 0.02...0.10)
                 ),
                 velocity: CGVector(
-                    dx: side * CGFloat.random(in: 28...54),
-                    dy: CGFloat.random(in: 12...28)
+                    dx: kickDir * CGFloat.random(in: 34...62),
+                    dy: CGFloat.random(in: 8...20)
                 ),
                 age: 0,
-                lifetime: Double.random(in: 0.42...0.64),
-                baseSize: max(6.5, size * 0.13),
+                lifetime: Double.random(in: 0.20...0.32),
+                baseSize: max(4.5, size * 0.095),
                 phase: CGFloat.random(in: 0...6.28),
                 glyph: ""
             )
@@ -658,6 +755,22 @@ private final class EffectsCanvasView: NSView {
             let maxY = max(parcelStartPoint.y, max(parcelEndPoint.y, control.y)) + 34
             rect = rect.union(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
         }
+        if isDragHoveringContent {
+            let center = CGPoint(x: dragHoverAnchor.x, y: dragHoverAnchor.y + characterSize * 0.5)
+            let pad = max(44, characterSize * 0.95)
+            let hoverRect = CGRect(x: center.x - pad, y: center.y - pad, width: pad * 2, height: pad * 2)
+            rect = rect.union(hoverRect)
+        }
+        if isDropShockwaveActive {
+            let pad = dropShockwaveMaxRadius + 10
+            let shockwaveRect = CGRect(
+                x: dropShockwaveCenter.x - pad,
+                y: dropShockwaveCenter.y - pad,
+                width: pad * 2,
+                height: pad * 2
+            )
+            rect = rect.union(shockwaveRect)
+        }
         for p in particles {
             let pad = p.baseSize * 2.1
             let pr = CGRect(
@@ -679,6 +792,14 @@ private final class EffectsCanvasView: NSView {
         defer { context.restoreGraphicsState() }
         context.shouldAntialias = true
 
+        if isDragHoveringContent {
+            drawDragHoverAnticipation(anchor: dragHoverAnchor, size: characterSize)
+        }
+
+        if isDropShockwaveActive {
+            drawDropShockwave()
+        }
+
         if let start = rubberArmStart, let end = rubberArmEnd {
             drawRubberArm(from: start, to: end)
         }
@@ -691,6 +812,88 @@ private final class EffectsCanvasView: NSView {
         for particle in particles {
             drawParticle(particle)
         }
+    }
+
+    private func drawDragHoverAnticipation(anchor: CGPoint, size: CGFloat) {
+        let center = CGPoint(x: anchor.x, y: anchor.y + size * 0.5)
+        let pulse = 0.5 + 0.5 * sin(CGFloat(animationTime) * 6.5)
+        let ringRadius = size * (0.58 + 0.08 * pulse)
+        let ringRect = CGRect(
+            x: center.x - ringRadius,
+            y: center.y - ringRadius,
+            width: ringRadius * 2,
+            height: ringRadius * 2
+        )
+
+        // Magnetic cyan outer aura
+        let auraPath = NSBezierPath(ovalIn: ringRect)
+        Self.parcelCyanColor.withAlphaComponent(0.28 + 0.18 * pulse).setStroke()
+        auraPath.lineWidth = 5.5
+        auraPath.stroke()
+
+        // Rotating dashed golden-cyan anticipation ring
+        let dashedPath = NSBezierPath(ovalIn: ringRect)
+        let pattern: [CGFloat] = [8, 6]
+        dashedPath.setLineDash(pattern, count: 2, phase: CGFloat(animationTime) * 28.0)
+        dashedPath.lineCapStyle = .round
+        Self.goldSparkleColor.withAlphaComponent(0.92).setStroke()
+        dashedPath.lineWidth = 2.4
+        dashedPath.stroke()
+
+        // Floating corner sparkles around sprite bounds
+        let cornerAngles: [CGFloat] = [.pi * 0.25, .pi * 0.75, .pi * 1.25, .pi * 1.75]
+        let orbitRadius = size * (0.64 + 0.05 * pulse)
+        for (idx, baseAngle) in cornerAngles.enumerated() {
+            let phase = CGFloat(idx) * 1.57
+            let bob = sin(CGFloat(animationTime) * 4.5 + phase) * 3.0
+            let pos = CGPoint(
+                x: center.x + cos(baseAngle) * orbitRadius,
+                y: center.y + sin(baseAngle) * orbitRadius + bob
+            )
+            let starRadius = max(5.5, size * (0.105 + 0.03 * abs(sin(CGFloat(animationTime) * 5.5 + phase))))
+            let star = makeStarPath(center: pos, points: 4, outerRadius: starRadius, innerRadius: starRadius * 0.30, rotation: 0)
+            let fillColor = (idx % 2 == 0) ? Self.goldSparkleColor : Self.parcelCyanColor
+            fillColor.withAlphaComponent(0.95).setFill()
+            star.fill()
+            Self.outlineColor.withAlphaComponent(0.85).setStroke()
+            star.lineWidth = 1.1
+            star.stroke()
+        }
+    }
+
+    private func drawDropShockwave() {
+        let t = CGFloat(min(max(dropShockwaveAge / Self.dropShockwaveDuration, 0), 1))
+        let eased = 1.0 - pow(1.0 - t, 3)
+        let startRadius = max(16, characterSize * 0.30)
+        let radius = startRadius + (dropShockwaveMaxRadius - startRadius) * eased
+        let alpha = max(0, 1.0 - t)
+
+        let ringRect = CGRect(
+            x: dropShockwaveCenter.x - radius,
+            y: dropShockwaveCenter.y - radius,
+            width: radius * 2,
+            height: radius * 2
+        )
+        let ring = NSBezierPath(ovalIn: ringRect)
+        Self.outlineColor.withAlphaComponent(0.82 * alpha).setStroke()
+        ring.lineWidth = max(2.2, 5.2 * (1.0 - t * 0.6))
+        ring.stroke()
+
+        Self.impactGoldColor.withAlphaComponent(0.95 * alpha).setStroke()
+        ring.lineWidth = max(1.6, 3.8 * (1.0 - t * 0.65))
+        ring.stroke()
+
+        let innerRadius = radius * 0.78
+        let innerRect = CGRect(
+            x: dropShockwaveCenter.x - innerRadius,
+            y: dropShockwaveCenter.y - innerRadius,
+            width: innerRadius * 2,
+            height: innerRadius * 2
+        )
+        let innerRing = NSBezierPath(ovalIn: innerRect)
+        NSColor.white.withAlphaComponent(0.72 * alpha).setStroke()
+        innerRing.lineWidth = 1.5
+        innerRing.stroke()
     }
 
     private func drawRubberArm(from start: CGPoint, to end: CGPoint) {
@@ -962,16 +1165,17 @@ private final class EffectsCanvasView: NSView {
             cloud.stroke()
 
         case .dustPuff:
-            let r = p.baseSize * (0.55 + progress * 0.75)
-            let dx = cos(p.phase) * r * 0.42
-            let dy = sin(p.phase) * r * 0.28
-            let lobeA = NSBezierPath(ovalIn: CGRect(x: p.position.x - r * 0.72 + dx, y: p.position.y - r * 0.62 + dy, width: r * 1.44, height: r * 1.24))
-            let lobeB = NSBezierPath(ovalIn: CGRect(x: p.position.x - r * 0.52 - dx, y: p.position.y - r * 0.48 - dy, width: r * 1.04, height: r * 0.96))
-            Self.dustColor.withAlphaComponent(0.84 * alpha).setFill()
+            let dustAlpha = pow(alpha, 1.35)
+            let r = p.baseSize * (0.65 + progress * 0.45)
+            let dx = cos(p.phase) * r * 0.36
+            let dy = sin(p.phase) * r * 0.24
+            let lobeA = NSBezierPath(ovalIn: CGRect(x: p.position.x - r * 0.68 + dx, y: p.position.y - r * 0.58 + dy, width: r * 1.36, height: r * 1.16))
+            let lobeB = NSBezierPath(ovalIn: CGRect(x: p.position.x - r * 0.48 - dx, y: p.position.y - r * 0.44 - dy, width: r * 0.96, height: r * 0.88))
+            Self.dustColor.withAlphaComponent(0.82 * dustAlpha).setFill()
             lobeA.fill()
             lobeB.fill()
-            NSColor(calibratedWhite: 0.68, alpha: 0.45 * alpha).setStroke()
-            lobeA.lineWidth = 1.0
+            NSColor(calibratedWhite: 0.68, alpha: 0.42 * dustAlpha).setStroke()
+            lobeA.lineWidth = 0.9
             lobeA.stroke()
 
         case .impactBurst:
@@ -1142,7 +1346,8 @@ public final class EffectsOverlayWindow: NSPanel {
         bubbleText: String?,
         isHidden: Bool,
         triggersIncomingParcelArc: Bool = false,
-        intentElapsed: TimeInterval = 0
+        intentElapsed: TimeInterval = 0,
+        isDragHoveringContent: Bool = false
     ) {
         // Keep click-through strictly enforced at all times.
         if !ignoresMouseEvents {
@@ -1177,6 +1382,11 @@ public final class EffectsOverlayWindow: NSPanel {
         let normalizedBubble = bubbleText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let autoParcel = (particle == .sparkles) && normalizedBubble.contains("phone")
         let effectiveParcelArc = triggersIncomingParcelArc || autoParcel
+        let isClipboardBubble = normalizedBubble.contains("got it")
+            || normalizedBubble.contains("copied")
+            || normalizedBubble.contains("caught it")
+            || normalizedBubble.contains("clipboard")
+        let isClipboardCaughtSignal = !isHidden && !effectiveParcelArc && particle == .sparkles && isClipboardBubble
 
         effectsCanvas.stepAndInvalidate(
             dt: dt,
@@ -1187,7 +1397,9 @@ public final class EffectsOverlayWindow: NSPanel {
             rubberArmLocalEnd: localArmEnd,
             isHidden: isHidden,
             triggersIncomingParcelArc: effectiveParcelArc,
-            intentElapsed: intentElapsed
+            intentElapsed: intentElapsed,
+            isDragHoveringContent: !isHidden && isDragHoveringContent,
+            isClipboardCaughtSignal: isClipboardCaughtSignal
         )
 
         updateBubble(

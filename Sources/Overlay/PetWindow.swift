@@ -38,6 +38,19 @@ public final class PetWindow: NSPanel {
     override public var canBecomeKey: Bool { false }
     override public var canBecomeMain: Bool { false }
 
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        return frameRect
+    }
+
+    public func setNotchOverlayMode(_ enabled: Bool) {
+        let targetLevel = enabled
+            ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 1)
+            : .floating
+        if level != targetLevel {
+            level = targetLevel
+        }
+    }
+
     /// Repositions the panel tightly around the character's bottom-center screen coordinate.
     public func updateLayout(
         bottomCenter: CGPoint,

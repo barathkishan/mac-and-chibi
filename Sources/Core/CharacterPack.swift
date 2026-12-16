@@ -43,6 +43,18 @@ public enum CharacterSpriteID: String, CaseIterable, Sendable, Codable {
     case phone_leap_catch
     case phone_victory
     case tease_windup
+    case stroll_0
+    case stroll_1
+    case stroll_2
+    case stroll_3
+    case notch_head_0
+    case notch_head_1
+    case notch_head_2
+    case notch_head_3
+    case search_hang_0
+    case search_hang_1
+    case fall_straight
+    case drop_ready
 }
 
 /// Visual-only ambient particles rendered around the character.

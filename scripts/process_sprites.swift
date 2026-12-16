@@ -19,6 +19,7 @@ struct QuadrantSpriteSpec {
     let col: Int // 0 = left, 1 = right
     let row: Int // 0 = top, 1 = bottom
     let alignment: VerticalAlignment
+    let targetHeight: Int
 }
 
 struct SheetSpec {
@@ -48,110 +49,143 @@ struct CropBox {
 }
 
 private let sourceDir = "/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924"
-private let repoRoot = "/Users/bkayyy/.gemini/antigravity/scratch/mac-and-chibi"
+private let repoRoot = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .path
 private let spritesOutputDir = "\(repoRoot)/Resources/Characters/luffy/sprites"
 private let iconOutputPath = "\(repoRoot)/Resources/Characters/luffy/straw_hat.png"
-private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet_v2.png"
+private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet_v3.png"
 
 private let sheetSpecs: [SheetSpec] = [
     SheetSpec(
         name: "sheet1",
         sourcePath: "\(sourceDir)/luffy_chibi_2x2_sprites_1797370272903.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "idle_sit", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "walk_1", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "walk_2", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "nap", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "idle_sit", col: 0, row: 0, alignment: .bottom, targetHeight: 176),
+            QuadrantSpriteSpec(id: "walk_1", col: 1, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "walk_2", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "nap", col: 1, row: 1, alignment: .bottom, targetHeight: 150),
         ]
     ),
     SheetSpec(
         name: "sheet2",
         sourcePath: "\(sourceDir)/luffy_chibi_2x2_spritesheet_v2_1797370321844.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "hang_tired", col: 0, row: 0, alignment: .top),
-            QuadrantSpriteSpec(id: "full_belly", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "gear2", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "hot_fan", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "hang_tired", col: 0, row: 0, alignment: .top, targetHeight: 228),
+            QuadrantSpriteSpec(id: "full_belly", col: 1, row: 0, alignment: .bottom, targetHeight: 176),
+            QuadrantSpriteSpec(id: "gear2", col: 0, row: 1, alignment: .bottom, targetHeight: 176),
+            QuadrantSpriteSpec(id: "hot_fan", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
         ]
     ),
     SheetSpec(
         name: "sheet3",
         sourcePath: "\(sourceDir)/luffy_chibi_pixel_poses_1797370269476.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "perch_sit", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "catch_happy", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "gomu_grab", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "drag_dangle", col: 1, row: 1, alignment: .center),
+            QuadrantSpriteSpec(id: "perch_sit", col: 0, row: 0, alignment: .bottom, targetHeight: 198),
+            QuadrantSpriteSpec(id: "catch_happy", col: 1, row: 0, alignment: .bottom, targetHeight: 198),
+            QuadrantSpriteSpec(id: "gomu_grab", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "drag_dangle", col: 1, row: 1, alignment: .center, targetHeight: 204),
         ]
     ),
     SheetSpec(
         name: "sheet4",
         sourcePath: "\(sourceDir)/luffy_chibi_pixel_2x2_grid_1797370287944.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "peek_notch", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "shocked_loud", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "stretch_yawn", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "gear5_hype", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "peek_notch", col: 0, row: 0, alignment: .bottom, targetHeight: 148),
+            QuadrantSpriteSpec(id: "shocked_loud", col: 1, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "stretch_yawn", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "gear5_hype", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
         ]
     ),
     SheetSpec(
         name: "anim_run_a",
         sourcePath: "\(sourceDir)/luffy_run_spritesheet_1797395622988.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "run_0", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "run_1", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "run_2", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "run_3", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "run_0", col: 0, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "run_1", col: 1, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "run_2", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "run_3", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
         ]
     ),
     SheetSpec(
         name: "anim_run_b_walk",
         sourcePath: "\(sourceDir)/luffy_chibi_stride_v3_1797395681671.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "run_4", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "run_5", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "walk_a", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "walk_b", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "run_4", col: 0, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "run_5", col: 1, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "walk_a", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "walk_b", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
         ]
     ),
     SheetSpec(
         name: "anim_idle_alive",
         sourcePath: "\(sourceDir)/luffy_chibi_idle_2x2_1797395610664.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "idle_stand", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "idle_blink", col: 1, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "idle_hat_adjust", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "idle_shadow_punch", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "idle_stand", col: 0, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "idle_blink", col: 1, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "idle_hat_adjust", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "idle_shadow_punch", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
         ]
     ),
     SheetSpec(
         name: "anim_notch_upsidedown",
         sourcePath: "\(sourceDir)/luffy_upside_down_spritesheet_1797395612039.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "notch_down_0", col: 0, row: 0, alignment: .top),
-            QuadrantSpriteSpec(id: "notch_down_1", col: 1, row: 0, alignment: .top),
-            QuadrantSpriteSpec(id: "notch_down_2", col: 0, row: 1, alignment: .top),
-            QuadrantSpriteSpec(id: "notch_down_3", col: 1, row: 1, alignment: .top),
+            QuadrantSpriteSpec(id: "notch_down_0", col: 0, row: 0, alignment: .top, targetHeight: 220),
+            QuadrantSpriteSpec(id: "notch_down_1", col: 1, row: 0, alignment: .top, targetHeight: 220),
+            QuadrantSpriteSpec(id: "notch_down_2", col: 0, row: 1, alignment: .top, targetHeight: 220),
+            QuadrantSpriteSpec(id: "notch_down_3", col: 1, row: 1, alignment: .top, targetHeight: 220),
         ]
     ),
     SheetSpec(
         name: "anim_throw_jump",
         sourcePath: "\(sourceDir)/luffy_physics_poses_sheet_v2_1797395640789.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "jump_crouch", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "jump_up", col: 1, row: 0, alignment: .center),
-            QuadrantSpriteSpec(id: "air_tumble", col: 0, row: 1, alignment: .center),
-            QuadrantSpriteSpec(id: "wall_bonk", col: 1, row: 1, alignment: .center),
+            QuadrantSpriteSpec(id: "jump_crouch", col: 0, row: 0, alignment: .bottom, targetHeight: 176),
+            QuadrantSpriteSpec(id: "jump_up", col: 1, row: 0, alignment: .center, targetHeight: 198),
+            QuadrantSpriteSpec(id: "air_tumble", col: 0, row: 1, alignment: .center, targetHeight: 150),
+            QuadrantSpriteSpec(id: "wall_bonk", col: 1, row: 1, alignment: .center, targetHeight: 198),
         ]
     ),
     SheetSpec(
         name: "anim_phone_tease",
         sourcePath: "\(sourceDir)/luffy_chibi_2x2_sprites_sheet_1797395618820.jpg",
         quadrants: [
-            QuadrantSpriteSpec(id: "phone_look_up", col: 0, row: 0, alignment: .bottom),
-            QuadrantSpriteSpec(id: "phone_leap_catch", col: 1, row: 0, alignment: .center),
-            QuadrantSpriteSpec(id: "phone_victory", col: 0, row: 1, alignment: .bottom),
-            QuadrantSpriteSpec(id: "tease_windup", col: 1, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "phone_look_up", col: 0, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "phone_leap_catch", col: 1, row: 0, alignment: .center, targetHeight: 198),
+            QuadrantSpriteSpec(id: "phone_victory", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "tease_windup", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_stroll_v3",
+        sourcePath: "\(sourceDir)/luffy_walk_2x2_1797413140154.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "stroll_0", col: 0, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "stroll_1", col: 1, row: 0, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "stroll_2", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "stroll_3", col: 1, row: 1, alignment: .bottom, targetHeight: 220),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_notch_head_v3",
+        sourcePath: "\(sourceDir)/luffy_notch_upside_down_2x2_1797413161902.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "notch_head_0", col: 0, row: 0, alignment: .top, targetHeight: 126),
+            QuadrantSpriteSpec(id: "notch_head_1", col: 1, row: 0, alignment: .top, targetHeight: 126),
+            QuadrantSpriteSpec(id: "notch_head_2", col: 0, row: 1, alignment: .top, targetHeight: 126),
+            QuadrantSpriteSpec(id: "notch_head_3", col: 1, row: 1, alignment: .top, targetHeight: 126),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_extra_v3",
+        sourcePath: "\(sourceDir)/luffy_sprites_extra_1797413143123.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "search_hang_0", col: 0, row: 0, alignment: .center, targetHeight: 198),
+            QuadrantSpriteSpec(id: "search_hang_1", col: 1, row: 0, alignment: .center, targetHeight: 198),
+            QuadrantSpriteSpec(id: "fall_straight", col: 0, row: 1, alignment: .center, targetHeight: 220),
+            QuadrantSpriteSpec(id: "drop_ready", col: 1, row: 1, alignment: .bottom, targetHeight: 198),
         ]
     ),
 ]
@@ -484,16 +518,17 @@ func tightBoundingBox(of buffer: RGBABuffer, alphaThreshold: UInt8 = 16) -> Crop
 func renderAlignedCanvas(
     croppedImage: CGImage,
     canvasSize: Int,
-    maxContentSize: Int,
+    maxContentWidth: Int,
+    maxContentHeight: Int,
     alignment: VerticalAlignment,
     interpolation: CGInterpolationQuality
 ) throws -> CGImage {
     let cropW = Double(croppedImage.width)
     let cropH = Double(croppedImage.height)
-    let scale = min(Double(maxContentSize) / cropW, Double(maxContentSize) / cropH)
+    let scale = min(Double(maxContentWidth) / cropW, Double(maxContentHeight) / cropH)
 
-    let scaledW = min(Double(maxContentSize), round(cropW * scale))
-    let scaledH = min(Double(maxContentSize), round(cropH * scale))
+    let scaledW = min(Double(maxContentWidth), round(cropW * scale))
+    let scaledH = min(Double(maxContentHeight), round(cropH * scale))
     let drawX = round((Double(canvasSize) - scaledW) * 0.5)
     let drawY: Double
     switch alignment {
@@ -604,7 +639,7 @@ func generateQAContactSheet(
     items: [(label: String, image: CGImage)],
     outputPath: String
 ) throws {
-    let cols = 5
+    let cols = 6
     let rows = max(1, (items.count + cols - 1) / cols)
     let cellW = 280
     let cellH = 256
@@ -751,7 +786,8 @@ func run() throws {
             let outputCG = try renderAlignedCanvas(
                 croppedImage: croppedCG,
                 canvasSize: 256,
-                maxContentSize: 232,
+                maxContentWidth: 236,
+                maxContentHeight: q.targetHeight,
                 alignment: q.alignment,
                 interpolation: .high
             )
@@ -801,7 +837,8 @@ func run() throws {
     let iconCG = try renderAlignedCanvas(
         croppedImage: croppedIconCG,
         canvasSize: 64,
-        maxContentSize: 58,
+        maxContentWidth: 58,
+        maxContentHeight: 58,
         alignment: .center,
         interpolation: .high
     )
@@ -818,7 +855,8 @@ func run() throws {
     let iconNative256 = try renderAlignedCanvas(
         croppedImage: iconCG,
         canvasSize: 256,
-        maxContentSize: 64,
+        maxContentWidth: 64,
+        maxContentHeight: 64,
         alignment: .center,
         interpolation: .none
     )
@@ -827,8 +865,8 @@ func run() throws {
     try generateQAContactSheet(items: qaItems, outputPath: qaSheetOutputPath)
     writtenFiles.append((
         path: qaSheetOutputPath,
-        width: 1400,
-        height: ((qaItems.count + 4) / 5) * 256,
+        width: 1680,
+        height: ((qaItems.count + 5) / 6) * 256,
         info: "QA contact sheet"
     ))
 

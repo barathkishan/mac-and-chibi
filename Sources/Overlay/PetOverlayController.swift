@@ -129,6 +129,7 @@ public final class PetOverlayController {
 
         if hidden {
             petCanvasView.cancelHoverTracking()
+            petWindow.setNotchOverlayMode(false)
             petWindow.updateLayout(
                 bottomCenter: physics.position,
                 characterSize: physics.characterSize,
@@ -171,7 +172,8 @@ public final class PetOverlayController {
             intent: latestIntent,
             presentation: latestPresentation,
             world: latestWorld,
-            traversalStyle: traversalStyle
+            traversalStyle: traversalStyle,
+            liveMouseLocation: NSEvent.mouseLocation
         )
 
         renderCurrentFrame(dt: dt)
@@ -188,13 +190,37 @@ public final class PetOverlayController {
                 ?? cachedSprite(for: .idle_sit, pack: pack)
         }
 
-        petCanvasView.facingRight = physics.facingRight
+        let isDropHover = petCanvasView.isDragHoveringContent
+        let effectiveFacingRight: Bool
+        let effectiveVerticalOffset: CGFloat
+        if isDropHover {
+            let mouseX = NSEvent.mouseLocation.x
+            if abs(mouseX - physics.position.x) > 4 {
+                effectiveFacingRight = mouseX >= physics.position.x
+            } else {
+                effectiveFacingRight = physics.facingRight
+            }
+            effectiveVerticalOffset = abs(sin(CGFloat(animationElapsed) * 10.0)) * 4.0
+        } else {
+            effectiveFacingRight = physics.facingRight
+            effectiveVerticalOffset = physics.verticalBounceOffset
+        }
+
+        petCanvasView.facingRight = effectiveFacingRight
         petCanvasView.characterSize = physics.characterSize
         petCanvasView.scaleX = physics.scaleX
         petCanvasView.scaleY = physics.scaleY
         petCanvasView.rotationRadians = physics.rotationRadians
-        petCanvasView.verticalOffset = physics.verticalBounceOffset
+        petCanvasView.verticalOffset = effectiveVerticalOffset
+        petCanvasView.isTopAnchored = (
+            spriteID == .hang_tired
+            || spriteID == .notch_head_0
+            || spriteID == .notch_head_1
+            || spriteID == .notch_head_2
+            || spriteID == .notch_head_3
+        )
 
+        petWindow.setNotchOverlayMode(physics.isNotchPeekActive && !hidden)
         petWindow.updateLayout(
             bottomCenter: physics.position,
             characterSize: physics.characterSize,
@@ -215,17 +241,27 @@ public final class PetOverlayController {
             bubbleText: hidden ? nil : latestBubbleText,
             isHidden: hidden,
             triggersIncomingParcelArc: latestPresentation.triggersIncomingParcelArc,
-            intentElapsed: physics.intentElapsed
+            intentElapsed: physics.intentElapsed,
+            isDragHoveringContent: petCanvasView.isDragHoveringContent
         )
     }
 
     private func resolvedParticle(hidden: Bool) -> ParticleKind {
         guard !hidden, !physics.isDragging else { return .none }
-        if case .sprintTo = latestIntent, physics.isMoving, !physics.isFalling {
+        let isSprint: Bool
+        if case .sprintTo = latestIntent {
+            isSprint = true
+        } else {
+            isSprint = false
+        }
+        if physics.isMoving && !physics.isFalling && (isSprint || physics.isFollowingCursor) {
             return .dustPuff
         }
-        if physics.isLandingSquash && latestPresentation.particle == .none {
+        if physics.isLandingDustBurst && latestPresentation.particle == .none {
             return .dustPuff
+        }
+        if latestPresentation.particle == .dustPuff {
+            return .none
         }
         return latestPresentation.particle
     }
@@ -234,11 +270,30 @@ public final class PetOverlayController {
         if physics.isDragging {
             return .drag_dangle
         }
+        if petCanvasView.isDragHoveringContent {
+            return .drop_ready
+        }
         if physics.wallBonkRemaining > 0 {
             return .wall_bonk
         }
         if physics.isThrown {
             return .air_tumble
+        }
+        if physics.isStraightFall && physics.isFalling {
+            return .fall_straight
+        }
+        switch physics.notchPhase {
+        case .crouch:
+            return .jump_crouch
+        case .slingshotClimb:
+            return .jump_up
+        case .peekOut:
+            let notchFrames: [CharacterSpriteID] = [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3]
+            let interval = max(0.14, latestPresentation.frameInterval)
+            let index = Int(animationElapsed / interval) % notchFrames.count
+            return notchFrames[index]
+        case .none:
+            break
         }
         if physics.isCrouchingBeforeJump {
             return .jump_crouch
@@ -251,6 +306,11 @@ public final class PetOverlayController {
         }
         if physics.isFalling && latestIntent != .remoteClipboardCaught {
             return .drag_dangle
+        }
+        if physics.isFollowingCursor && physics.isMoving {
+            let strollFrames: [CharacterSpriteID] = [.stroll_0, .stroll_1, .stroll_2, .stroll_3]
+            let index = Int(physics.strideDistance / 20) % strollFrames.count
+            return strollFrames[index]
         }
 
         switch latestIntent {
@@ -302,8 +362,10 @@ public final class PetOverlayController {
         switch spriteID {
         case .wall_bonk:
             return .shocked_loud
-        case .air_tumble:
+        case .air_tumble, .fall_straight:
             return .drag_dangle
+        case .drop_ready:
+            return .catch_happy
         case .jump_crouch:
             return .idle_sit
         case .jump_up:
@@ -316,9 +378,14 @@ public final class PetOverlayController {
             return .gomu_grab
         case .idle_stand, .idle_blink, .idle_hat_adjust, .idle_shadow_punch:
             return .idle_sit
-        case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3:
+        case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3,
+             .notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3:
             return .peek_notch
-        case .run_0, .run_1, .run_2, .run_3, .run_4, .run_5, .walk_a, .walk_b:
+        case .search_hang_0, .search_hang_1:
+            return .hang_tired
+        case .run_0, .run_1, .run_2, .run_3, .run_4, .run_5,
+             .walk_a, .walk_b,
+             .stroll_0, .stroll_1, .stroll_2, .stroll_3:
             return .walk_1
         default:
             return latestPresentation.primarySprite
@@ -356,9 +423,21 @@ public final class PetOverlayController {
             guard let self else { return }
             self.physics.beginDrag(at: self.physics.position)
             self.onUserEvent?(.userDragStarted)
+            self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onDragMoved = { [weak self] newBottomCenter in
-            self?.physics.dragTo(newBottomCenter)
+            guard let self else { return }
+            self.physics.dragTo(newBottomCenter)
+            let traversalStyle = self.latestPack?.traversalStyle ?? .rubberSlingshot
+            self.physics.step(
+                dt: 1.0 / 60.0,
+                intent: self.latestIntent,
+                presentation: self.latestPresentation,
+                world: self.latestWorld,
+                traversalStyle: traversalStyle,
+                liveMouseLocation: NSEvent.mouseLocation
+            )
+            self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onDragEnded = { [weak self] finalBottomCenter, releaseVelocity in
             guard let self else { return }
@@ -368,6 +447,20 @@ public final class PetOverlayController {
                 world: self.latestWorld
             )
             self.onUserEvent?(.userDragEnded(position: finalBottomCenter))
+            let traversalStyle = self.latestPack?.traversalStyle ?? .rubberSlingshot
+            self.physics.step(
+                dt: 1.0 / 60.0,
+                intent: self.latestIntent,
+                presentation: self.latestPresentation,
+                world: self.latestWorld,
+                traversalStyle: traversalStyle,
+                liveMouseLocation: NSEvent.mouseLocation
+            )
+            self.renderCurrentFrame(dt: 0)
+        }
+        petCanvasView.onDragHoverChanged = { [weak self] _ in
+            guard let self else { return }
+            self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onBeforePasteboardWrite = { [weak self] in
             self?.onBeforePasteboardWrite?()

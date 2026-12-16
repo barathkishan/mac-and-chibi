@@ -477,14 +477,14 @@ final class BrainTests: XCTestCase {
             .photobombPose
         )
 
-        // S29: Caps Lock yelling (>= 1.5s) with 30s cooldown
+        // S29: Caps Lock yelling (>= 0.8s) with 25s cooldown
         let capsBrain = makeBrain()
         XCTAssertNotEqual(
-            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.4), now: t(0)),
+            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 0.79), now: t(0)),
             .reactCapsLockYelling
         )
         XCTAssertEqual(
-            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.5), now: t(1)),
+            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 0.8), now: t(1)),
             .reactCapsLockYelling
         )
         XCTAssertNotEqual(
@@ -492,7 +492,7 @@ final class BrainTests: XCTestCase {
             .reactCapsLockYelling
         )
         XCTAssertEqual(
-            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 35.0), now: t(32)),
+            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 30.0), now: t(26.5)),
             .reactCapsLockYelling
         )
     }
@@ -846,15 +846,15 @@ final class BrainTests: XCTestCase {
         XCTAssertFalse(brain.isThrown)
     }
 
-    func testCapsLockResponsiveAt1_5SecondsWith30sCooldown() {
+    func testCapsLockResponsiveAt0_8SecondsWith25sCooldown() {
         let brain = makeBrain()
 
         XCTAssertNotEqual(
-            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.49), now: t(0)),
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 0.79), now: t(0)),
             .reactCapsLockYelling
         )
         XCTAssertEqual(
-            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.5), now: t(1)),
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 0.8), now: t(1)),
             .reactCapsLockYelling
         )
         // Holds for 3.2s
@@ -862,20 +862,81 @@ final class BrainTests: XCTestCase {
             brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 4.0), now: t(4.1)),
             .reactCapsLockYelling
         )
-        // Expires after 3.2s and stays suppressed during 30s cooldown
+        // Expires after 3.2s and stays suppressed during 25s cooldown
         XCTAssertNotEqual(
             brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 10.0), now: t(4.3)),
             .reactCapsLockYelling
         )
         XCTAssertNotEqual(
-            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 25.0), now: t(30.9)),
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 24.0), now: t(25.9)),
             .reactCapsLockYelling
         )
-        // Ready again after 30s cooldown
+        // Ready again after 25s cooldown
         XCTAssertEqual(
-            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 32.0), now: t(31.1)),
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 26.0), now: t(26.1)),
             .reactCapsLockYelling
         )
+    }
+
+    func testCapsLockToggleOffClearsCooldownAndReactsImmediatelyOnNextEnable() {
+        let brain = makeBrain()
+
+        // Initial Caps Lock yelling trigger at t(0)
+        XCTAssertEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 0.8), now: t(0)),
+            .reactCapsLockYelling
+        )
+        XCTAssertEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.8), now: t(1)),
+            .reactCapsLockYelling
+        )
+
+        // Toggling Caps Lock OFF immediately clears both active override and 25s cooldown
+        let offIntent = brain.tick(world: WorldState(isCapsLockOn: false, capsLockTypingSeconds: 0.0), now: t(2))
+        XCTAssertNotEqual(offIntent, .reactCapsLockYelling)
+
+        // Turning Caps Lock back ON well inside the 25s cooldown triggers immediately at >= 0.8s
+        XCTAssertEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 0.8), now: t(3)),
+            .reactCapsLockYelling
+        )
+    }
+
+    func testCleanTransitionsOutOfSearchBarPerchAndNotchPeek() {
+        let brain = makeBrain(
+            weights: PersonalityWeights(curiosityBias: 2.2, playfulnessBias: 1.6, napBias: 0.2),
+            drives: BrainDrives(energy: 0.85, curiosity: 0.90, playfulness: 0.80, focusRespect: 0.1, sleepiness: 0.1),
+            seed: 42
+        )
+        let searchFrame = CGRect(x: 370, y: 520, width: 700, height: 54)
+        let notchScreen = ScreenGeometry(
+            notchRect: CGRect(x: 615, y: 868, width: 210, height: 32)
+        )
+
+        // Enter search bar perch -> exit cleanly as soon as searchBarFrame disappears
+        XCTAssertEqual(
+            brain.tick(world: WorldState(screen: notchScreen, searchBarFrame: searchFrame), now: t(0)),
+            .perchOnSearchBar(searchFrame)
+        )
+        let afterSearchBar = brain.tick(world: WorldState(screen: notchScreen, searchBarFrame: nil), now: t(1))
+        if case .perchOnSearchBar = afterSearchBar {
+            XCTFail("Expected clean transition out of .perchOnSearchBar once searchBarFrame is nil")
+        }
+
+        // Enter .peekFromNotch -> verify it transitions cleanly out after dwell expires (max 6.5s)
+        var notchStartTime: TimeInterval?
+        for sec in stride(from: 2.0, through: 120.0, by: 2.0) {
+            if brain.tick(world: WorldState(screen: notchScreen), now: t(sec)) == .peekFromNotch {
+                notchStartTime = sec
+                break
+            }
+        }
+        guard let start = notchStartTime else {
+            XCTFail("Expected .peekFromNotch to occur")
+            return
+        }
+        let afterNotchDwell = brain.tick(world: WorldState(screen: notchScreen), now: t(start + 7.0))
+        XCTAssertNotEqual(afterNotchDwell, .peekFromNotch, "Expected clean transition out of .peekFromNotch after dwell")
     }
 
     func testSoftmaxAutonomousVarietyProducesDiverseLivelyIntents() {

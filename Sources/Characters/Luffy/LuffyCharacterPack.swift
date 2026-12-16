@@ -65,8 +65,8 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             )
         case .walkTo, .strollTo:
             return IntentPresentation(
-                primarySprite: .walk_1,
-                frames: [.walk_1, .walk_a, .walk_2, .walk_b],
+                primarySprite: .stroll_0,
+                frames: [.stroll_0, .stroll_1, .stroll_2, .stroll_3],
                 frameInterval: 0.18,
                 speedCoupledFrames: true
             )
@@ -75,7 +75,7 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 primarySprite: .run_0,
                 frames: [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5],
                 frameInterval: 0.09,
-                particle: .dustPuff,
+                particle: .none,
                 speedCoupledFrames: true
             )
         case .playfulEmote:
@@ -112,9 +112,9 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             )
         case .peekBackIn:
             return IntentPresentation(
-                primarySprite: .notch_down_0,
-                frames: [.notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3],
-                frameInterval: 0.55,
+                primarySprite: .notch_head_0,
+                frames: [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3],
+                frameInterval: 0.65,
                 isUpsideDownNotch: true
             )
         case .stealthHide:
@@ -257,9 +257,9 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             )
         case .peekFromNotch:
             return IntentPresentation(
-                primarySprite: .notch_down_0,
-                frames: [.notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3],
-                frameInterval: 0.55,
+                primarySprite: .notch_head_0,
+                frames: [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3],
+                frameInterval: 0.65,
                 bubbleKey: "peekFromNotch",
                 isUpsideDownNotch: true
             )
@@ -275,8 +275,9 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             )
         case .perchOnSearchBar:
             return IntentPresentation(
-                primarySprite: .perch_sit,
-                frames: [.perch_sit],
+                primarySprite: .search_hang_0,
+                frames: [.search_hang_0, .search_hang_1],
+                frameInterval: 0.85,
                 usesRubberArm: true
             )
         case .reactVolumeLoud:
@@ -343,9 +344,9 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             )
         case .clipboardCaught:
             return IntentPresentation(
-                primarySprite: .catch_happy,
-                frames: [.jump_up, .catch_happy],
-                frameInterval: 0.24,
+                primarySprite: .drop_ready,
+                frames: [.drop_ready, .phone_leap_catch, .phone_victory],
+                frameInterval: 0.30,
                 particle: .sparkles,
                 bubbleKey: "clipboardCaught",
                 loopAnimation: false

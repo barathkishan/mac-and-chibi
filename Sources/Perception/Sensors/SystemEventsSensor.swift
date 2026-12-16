@@ -3,6 +3,8 @@ import AppKit
 import CoreGraphics
 import CoreAudio
 import AudioToolbox
+import IOKit
+import IOKit.hidsystem
 import MacAndChibiCore
 
 /// Monitors output volume/mute, appearance theme shifts, app crashes, system wake,
@@ -58,7 +60,6 @@ internal final class SystemEventsSensor {
     private var isDarkMode: Bool
     private var isCapsLockOn: Bool = false
     private var capsLockTypingSeconds: TimeInterval = 0
-    private var capsLockTypingStartDate: Date?
     private var lastCapsLockKeyDownDate: Date?
     private var recentKeyDownDates: [Date] = []
     private var lastSampleDate: Date?
@@ -87,7 +88,6 @@ internal final class SystemEventsSensor {
         isDarkMode = Self.readIsDarkMode()
         isCapsLockOn = Self.readIsCapsLockOn()
         capsLockTypingSeconds = 0
-        capsLockTypingStartDate = nil
         lastCapsLockKeyDownDate = nil
         recentKeyDownDates = []
         lastSampleDate = Date()
@@ -104,7 +104,6 @@ internal final class SystemEventsSensor {
         guard isRunning else { return }
         isRunning = false
         capsLockTypingSeconds = 0
-        capsLockTypingStartDate = nil
         lastCapsLockKeyDownDate = nil
         recentKeyDownDates = []
         lastSampleDate = nil
@@ -127,30 +126,26 @@ internal final class SystemEventsSensor {
             onEvent?(.themeChanged(isLight: !currentDarkMode))
         }
 
-        // Permission-free Caps Lock + keyDown recency via CGEventSource (.combinedSessionState).
+        // Permission-free hardware Caps Lock + HID idle recency (IOHIDSystem + fallback CGEventSource).
+        let wasCapsLockOn = isCapsLockOn
         isCapsLockOn = Self.readIsCapsLockOn()
         let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
         let cgKeyRecentlyPressed = keyIdle.isFinite && keyIdle >= 0 && keyIdle < 2.5
+        let monitorKeyRecentlyPressed = lastCapsLockKeyDownDate.map { now.timeIntervalSince($0) <= 2.5 } ?? false
+        let hidIdleSeconds = Self.readHIDIdleSeconds()
 
         if !isCapsLockOn || rawDt > 10.0 {
-            capsLockTypingStartDate = nil
             lastCapsLockKeyDownDate = nil
             capsLockTypingSeconds = 0
-        } else {
-            let monitorKeyRecentlyPressed = lastCapsLockKeyDownDate.map { now.timeIntervalSince($0) <= 2.5 } ?? false
-            if cgKeyRecentlyPressed || monitorKeyRecentlyPressed {
-                if capsLockTypingStartDate == nil {
-                    let initialBackdate = cgKeyRecentlyPressed ? min(keyIdle, 1.0) : 0
-                    capsLockTypingStartDate = now.addingTimeInterval(-initialBackdate)
-                }
-                if let start = capsLockTypingStartDate {
-                    capsLockTypingSeconds = max(capsLockTypingSeconds, now.timeIntervalSince(start))
-                }
+        } else if hidIdleSeconds < 15.0 || cgKeyRecentlyPressed || monitorKeyRecentlyPressed {
+            if !wasCapsLockOn || capsLockTypingSeconds == 0 {
+                capsLockTypingSeconds = 0.5
             } else {
-                capsLockTypingStartDate = nil
-                lastCapsLockKeyDownDate = nil
-                capsLockTypingSeconds = 0
+                capsLockTypingSeconds += dt
             }
+        } else {
+            lastCapsLockKeyDownDate = nil
+            capsLockTypingSeconds = 0
         }
 
         // S11: deep-work rapid typing cadence (>= 18 keys in the last 6s, active within 2.5s),
@@ -276,7 +271,6 @@ internal final class SystemEventsSensor {
 
         isCapsLockOn = capsLockOn
         if !capsLockOn {
-            capsLockTypingStartDate = nil
             lastCapsLockKeyDownDate = nil
             capsLockTypingSeconds = 0
         }
@@ -292,9 +286,6 @@ internal final class SystemEventsSensor {
         }
 
         if capsLockOn {
-            if capsLockTypingStartDate == nil {
-                capsLockTypingStartDate = now
-            }
             lastCapsLockKeyDownDate = now
         }
     }
@@ -388,8 +379,65 @@ internal final class SystemEventsSensor {
     }
 
     private static func readIsCapsLockOn() -> Bool {
-        CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        readHardwareCapsLockState()
+            || CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
             || NSEvent.modifierFlags.contains(.capsLock)
+    }
+
+    private static func readHardwareCapsLockState() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        guard service != IO_OBJECT_NULL else {
+            return false
+        }
+        defer { IOObjectRelease(service) }
+
+        var connect: io_connect_t = IO_OBJECT_NULL
+        let openResult = IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connect)
+        guard openResult == KERN_SUCCESS, connect != IO_OBJECT_NULL else {
+            return false
+        }
+        defer { IOServiceClose(connect) }
+
+        var state = false
+        let lockResult = IOHIDGetModifierLockState(connect, Int32(kIOHIDCapsLockState), &state)
+        return lockResult == KERN_SUCCESS && state
+    }
+
+    private static func readHIDIdleSeconds() -> TimeInterval {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        if service != IO_OBJECT_NULL {
+            defer { IOObjectRelease(service) }
+            if let idleProperty = IORegistryEntryCreateCFProperty(
+                service,
+                "HIDIdleTime" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue(),
+               let number = idleProperty as? NSNumber {
+                let seconds = number.doubleValue / 1_000_000_000.0
+                if seconds.isFinite && seconds >= 0 {
+                    return seconds
+                }
+            }
+        }
+
+        let fallbackEventTypes: [CGEventType] = [
+            .mouseMoved,
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+            .keyDown,
+            .flagsChanged,
+            .scrollWheel,
+            .tabletPointer
+        ]
+        var minimumIdle: TimeInterval?
+        for eventType in fallbackEventTypes {
+            let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
+            guard seconds.isFinite && seconds >= 0 else { continue }
+            minimumIdle = minimumIdle.map { min($0, seconds) } ?? seconds
+        }
+        return minimumIdle ?? 0
     }
 
     private static func readAudioVolumeAndMute() -> (volume: Float, isMuted: Bool) {

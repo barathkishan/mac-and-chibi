@@ -1,5 +1,7 @@
 import Foundation
 import CoreGraphics
+import IOKit
+import IOKit.hidsystem
 import MacAndChibiCore
 
 /// Monitors human input idle duration, AFK return transitions, active session time, and local hour (S18–S20).
@@ -74,7 +76,7 @@ internal final class RhythmSensor {
     }
 
     private static func readIdleSeconds() -> TimeInterval {
-        var minimumIdle: TimeInterval?
+        var minimumIdle: TimeInterval? = readIORegistryHIDIdleSeconds()
 
         for eventType in trackedEventTypes {
             let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
@@ -87,5 +89,24 @@ internal final class RhythmSensor {
         }
 
         return minimumIdle ?? 0
+    }
+
+    private static func readIORegistryHIDIdleSeconds() -> TimeInterval? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+
+        guard let idleProperty = IORegistryEntryCreateCFProperty(
+            service,
+            "HIDIdleTime" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue(),
+              let number = idleProperty as? NSNumber else {
+            return nil
+        }
+
+        let seconds = number.doubleValue / 1_000_000_000.0
+        return (seconds.isFinite && seconds >= 0) ? seconds : nil
     }
 }
