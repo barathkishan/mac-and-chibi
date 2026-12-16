@@ -37,12 +37,24 @@ public final class ComicBubbleView: NSView {
         }
     }
 
-    private static let tailHeight: CGFloat = 8
-    private static let tailHalfWidth: CGFloat = 6
-    private static let cornerRadius: CGFloat = 9
-    private static let horizontalPadding: CGFloat = 12
-    private static let verticalPadding: CGFloat = 7
-    private static let maxTextWidth: CGFloat = 172
+    public var scaleFactor: CGFloat = 1.0 {
+        didSet {
+            let clamped = min(max(scaleFactor, 0.72), 1.32)
+            if scaleFactor != clamped {
+                scaleFactor = clamped
+            }
+            if abs(scaleFactor - oldValue) > 0.01 {
+                needsDisplay = true
+            }
+        }
+    }
+
+    private var scaledTailHeight: CGFloat { round(7.0 * scaleFactor) }
+    private var scaledTailHalfWidth: CGFloat { round(5.5 * scaleFactor) }
+    private var scaledCornerRadius: CGFloat { round(8.5 * scaleFactor) }
+    private var scaledHorizontalPadding: CGFloat { round(10.0 * scaleFactor) }
+    private var scaledVerticalPadding: CGFloat { round(5.5 * scaleFactor) }
+    private var scaledMaxTextWidth: CGFloat { round(160.0 * scaleFactor) }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -59,14 +71,14 @@ public final class ComicBubbleView: NSView {
     public override var isOpaque: Bool { false }
 
     public func preferredSize(for text: String) -> CGSize {
-        let attr = Self.attributedText(for: text)
+        let attr = attributedText(for: text)
         let measured = attr.boundingRect(
-            with: NSSize(width: Self.maxTextWidth, height: 140),
+            with: NSSize(width: scaledMaxTextWidth, height: 140),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
-        let bodyW = max(46, ceil(measured.width) + Self.horizontalPadding * 2)
-        let bodyH = max(28, ceil(measured.height) + Self.verticalPadding * 2)
-        return CGSize(width: bodyW + 4, height: bodyH + Self.tailHeight + 4)
+        let bodyW = max(round(40 * scaleFactor), ceil(measured.width) + scaledHorizontalPadding * 2)
+        let bodyH = max(round(24 * scaleFactor), ceil(measured.height) + scaledVerticalPadding * 2)
+        return CGSize(width: bodyW + 4, height: bodyH + scaledTailHeight + 4)
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -78,25 +90,26 @@ public final class ComicBubbleView: NSView {
         context.shouldAntialias = true
 
         let strokeInset: CGFloat = 2.0
+        let tailH = scaledTailHeight
         let bodyRect: CGRect
         switch tailPlacement {
         case .bottom:
             bodyRect = CGRect(
                 x: strokeInset,
-                y: Self.tailHeight + strokeInset,
+                y: tailH + strokeInset,
                 width: bounds.width - strokeInset * 2,
-                height: bounds.height - Self.tailHeight - strokeInset * 2
+                height: bounds.height - tailH - strokeInset * 2
             )
         case .top:
             bodyRect = CGRect(
                 x: strokeInset,
                 y: strokeInset,
                 width: bounds.width - strokeInset * 2,
-                height: bounds.height - Self.tailHeight - strokeInset * 2
+                height: bounds.height - tailH - strokeInset * 2
             )
         }
 
-        guard bodyRect.width > 20, bodyRect.height > 16 else { return }
+        guard bodyRect.width > 18, bodyRect.height > 14 else { return }
 
         let path = makeBubblePath(bodyRect: bodyRect, tailPlacement: tailPlacement)
 
@@ -104,7 +117,7 @@ public final class ComicBubbleView: NSView {
         context.saveGraphicsState()
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
-        shadow.shadowBlurRadius = 4.5
+        shadow.shadowBlurRadius = 4.0 * scaleFactor
         shadow.shadowOffset = NSSize(width: 0, height: -1.5)
         shadow.set()
         NSColor.white.setFill()
@@ -113,14 +126,14 @@ public final class ComicBubbleView: NSView {
 
         // Crisp dark comic border
         NSColor(calibratedRed: 0.176, green: 0.110, blue: 0.078, alpha: 1.0).setStroke()
-        path.lineWidth = 1.8
+        path.lineWidth = max(1.35, 1.75 * scaleFactor)
         path.lineJoinStyle = .round
         path.stroke()
 
         // Draw comic text centered inside bodyRect
-        let attr = Self.attributedText(for: text)
+        let attr = attributedText(for: text)
         let textBounds = attr.boundingRect(
-            with: NSSize(width: bodyRect.width - Self.horizontalPadding * 1.6, height: bodyRect.height),
+            with: NSSize(width: max(20, bodyRect.width - scaledHorizontalPadding * 1.4), height: bodyRect.height),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
         let textRect = CGRect(
@@ -133,17 +146,19 @@ public final class ComicBubbleView: NSView {
     }
 
     private func makeBubblePath(bodyRect: CGRect, tailPlacement: TailPlacement) -> NSBezierPath {
-        let r = min(Self.cornerRadius, min(bodyRect.width, bodyRect.height) * 0.35)
-        let minTipX = bodyRect.minX + r + Self.tailHalfWidth + 2
-        let maxTipX = bodyRect.maxX - r - Self.tailHalfWidth - 2
+        let r = min(scaledCornerRadius, min(bodyRect.width, bodyRect.height) * 0.35)
+        let tailH = scaledTailHeight
+        let tailHalfW = scaledTailHalfWidth
+        let minTipX = bodyRect.minX + r + tailHalfW + 2
+        let maxTipX = bodyRect.maxX - r - tailHalfW - 2
         let tipX: CGFloat
         if minTipX <= maxTipX {
             tipX = min(max(tailTargetX, minTipX), maxTipX)
         } else {
             tipX = bodyRect.midX
         }
-        let leftBaseX = tipX - Self.tailHalfWidth
-        let rightBaseX = tipX + Self.tailHalfWidth
+        let leftBaseX = tipX - tailHalfW
+        let rightBaseX = tipX + tailHalfW
 
         let path = NSBezierPath()
 
@@ -152,7 +167,7 @@ public final class ComicBubbleView: NSView {
 
         if tailPlacement == .bottom {
             path.line(to: CGPoint(x: leftBaseX, y: bodyRect.minY))
-            path.line(to: CGPoint(x: tipX, y: bodyRect.minY - Self.tailHeight))
+            path.line(to: CGPoint(x: tipX, y: bodyRect.minY - tailH))
             path.line(to: CGPoint(x: rightBaseX, y: bodyRect.minY))
         }
 
@@ -174,7 +189,7 @@ public final class ComicBubbleView: NSView {
 
         if tailPlacement == .top {
             path.line(to: CGPoint(x: rightBaseX, y: bodyRect.maxY))
-            path.line(to: CGPoint(x: tipX, y: bodyRect.maxY + Self.tailHeight))
+            path.line(to: CGPoint(x: tipX, y: bodyRect.maxY + tailH))
             path.line(to: CGPoint(x: leftBaseX, y: bodyRect.maxY))
         }
 
@@ -198,12 +213,13 @@ public final class ComicBubbleView: NSView {
         return path
     }
 
-    private static func attributedText(for text: String) -> NSAttributedString {
+    private func attributedText(for text: String) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         paragraph.lineBreakMode = .byWordWrapping
 
-        let font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        let fontSize = round(11.2 * scaleFactor * 10.0) / 10.0
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .bold)
         let color = NSColor(calibratedRed: 0.12, green: 0.08, blue: 0.06, alpha: 1.0)
 
         return NSAttributedString(
@@ -1335,6 +1351,11 @@ public final class EffectsOverlayWindow: NSPanel {
     override public var canBecomeKey: Bool { false }
     override public var canBecomeMain: Bool { false }
 
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Keep exact 1:1 screen coordinates without menu-bar clamping so bubbles & arms align snugly.
+        frameRect
+    }
+
     public func update(
         dt: TimeInterval,
         screen: ScreenGeometry,
@@ -1347,7 +1368,9 @@ public final class EffectsOverlayWindow: NSPanel {
         isHidden: Bool,
         triggersIncomingParcelArc: Bool = false,
         intentElapsed: TimeInterval = 0,
-        isDragHoveringContent: Bool = false
+        isDragHoveringContent: Bool = false,
+        visualTopRatio: CGFloat = 0.86,
+        visualBottomRatio: CGFloat = 0.0
     ) {
         // Keep click-through strictly enforced at all times.
         if !ignoresMouseEvents {
@@ -1364,10 +1387,11 @@ public final class EffectsOverlayWindow: NSPanel {
             || abs(frame.size.height - targetFrame.size.height) > 0.5
         {
             setFrame(targetFrame, display: false)
-            effectsCanvas.frame = NSRect(origin: .zero, size: targetFrame.size)
+            effectsCanvas.frame = NSRect(origin: .zero, size: frame.size)
         }
 
-        let origin = targetFrame.origin
+        let actualFrame = self.frame
+        let origin = actualFrame.origin
         let localCharacterPos = CGPoint(
             x: characterBottomCenter.x - origin.x,
             y: characterBottomCenter.y - origin.y
@@ -1406,9 +1430,11 @@ public final class EffectsOverlayWindow: NSPanel {
             bubbleText: bubbleText,
             isHidden: isHidden,
             screen: screen,
-            windowFrame: targetFrame,
+            windowFrame: actualFrame,
             characterBottomCenter: characterBottomCenter,
-            characterSize: characterSize
+            characterSize: characterSize,
+            visualTopRatio: visualTopRatio,
+            visualBottomRatio: visualBottomRatio
         )
     }
 
@@ -1418,7 +1444,9 @@ public final class EffectsOverlayWindow: NSPanel {
         screen: ScreenGeometry,
         windowFrame: NSRect,
         characterBottomCenter: CGPoint,
-        characterSize: CGFloat
+        characterSize: CGFloat,
+        visualTopRatio: CGFloat,
+        visualBottomRatio: CGFloat
     ) {
         let trimmed = bubbleText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveText = (isHidden || trimmed == nil || trimmed!.isEmpty) ? nil : trimmed
@@ -1440,13 +1468,21 @@ public final class EffectsOverlayWindow: NSPanel {
             return
         }
 
+        let targetScale = min(max(characterSize / 84.0, 0.72), 1.32)
+        bubbleView.scaleFactor = targetScale
+
         let bubbleSize = bubbleView.preferredSize(for: text)
+        let clampedTopRatio = min(max(visualTopRatio, 0.35), 1.0)
+        let clampedBottomRatio = min(max(visualBottomRatio, 0.0), 0.75)
+        let visualTopY = characterBottomCenter.y + characterSize * clampedTopRatio
+        let visualBottomY = characterBottomCenter.y + characterSize * clampedBottomRatio
+        let snugGap = max(2.0, round(characterSize * 0.04))
+
         let topQuarterThreshold = windowFrame.minY + windowFrame.height * 0.75
-        let spriteTopY = characterBottomCenter.y + characterSize
-        let wouldClipMenuBar = spriteTopY + bubbleSize.height + 10 > windowFrame.maxY - screen.menuBarHeight
+        let wouldClipMenuBar = visualTopY + bubbleSize.height + snugGap + 4 > windowFrame.maxY - screen.menuBarHeight
         let nearNotch: Bool
         if let notch = screen.notchRect {
-            nearNotch = spriteTopY + 24 >= notch.minY - 8
+            nearNotch = visualTopY + 18 >= notch.minY - 8
         } else {
             nearNotch = false
         }
@@ -1454,11 +1490,11 @@ public final class EffectsOverlayWindow: NSPanel {
 
         let tailPlacement: ComicBubbleView.TailPlacement = shouldFlipBelow ? .top : .bottom
         let rawBubbleY = shouldFlipBelow
-            ? (characterBottomCenter.y - 6 - bubbleSize.height)
-            : (spriteTopY + 6)
+            ? (visualBottomY - snugGap - bubbleSize.height)
+            : (visualTopY + snugGap)
 
-        let minBubbleY = windowFrame.minY + 8
-        let maxBubbleY = max(minBubbleY, windowFrame.maxY - screen.menuBarHeight - bubbleSize.height - 6)
+        let minBubbleY = windowFrame.minY + 6
+        let maxBubbleY = max(minBubbleY, windowFrame.maxY - screen.menuBarHeight - bubbleSize.height - 4)
         let clampedBubbleY = min(max(rawBubbleY, minBubbleY), maxBubbleY)
 
         let horizontalMargin: CGFloat = 10

@@ -229,6 +229,7 @@ public final class PetOverlayController {
         )
 
         let activeParticle = resolvedParticle(hidden: hidden)
+        let visualBounds = Self.visualVerticalBounds(for: spriteID)
 
         effectsWindow.update(
             dt: dt,
@@ -242,8 +243,35 @@ public final class PetOverlayController {
             isHidden: hidden,
             triggersIncomingParcelArc: latestPresentation.triggersIncomingParcelArc,
             intentElapsed: physics.intentElapsed,
-            isDragHoveringContent: petCanvasView.isDragHoveringContent
+            isDragHoveringContent: petCanvasView.isDragHoveringContent,
+            visualTopRatio: visualBounds.topRatio,
+            visualBottomRatio: visualBounds.bottomRatio
         )
+    }
+
+    private static func visualVerticalBounds(for spriteID: CharacterSpriteID) -> (bottomRatio: CGFloat, topRatio: CGFloat) {
+        switch spriteID {
+        case .idle_sit, .full_belly, .gear2, .jump_crouch:
+            return (0.0, 0.69)
+        case .perch_sit, .catch_happy, .drop_ready:
+            return (0.0, 0.78)
+        case .nap, .peek_notch:
+            return (0.0, 0.59)
+        case .drag_dangle, .jump_up, .wall_bonk, .phone_leap_catch, .search_hang_0, .search_hang_1:
+            return (0.11, 0.89)
+        case .fall_straight:
+            return (0.07, 0.93)
+        case .air_tumble:
+            return (0.21, 0.79)
+        case .hang_tired:
+            return (0.11, 1.0)
+        case .notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3:
+            return (0.50, 1.0)
+        case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3:
+            return (0.14, 1.0)
+        default:
+            return (0.0, 0.86)
+        }
     }
 
     private func resolvedParticle(hidden: Bool) -> ParticleKind {

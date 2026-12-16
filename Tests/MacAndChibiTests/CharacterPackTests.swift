@@ -259,6 +259,7 @@ final class CharacterPackTests: XCTestCase {
         let emote = pack.presentation(for: .playfulEmote)
         XCTAssertEqual(emote.frames, [.idle_hat_adjust, .idle_shadow_punch, .idle_stand])
         XCTAssertEqual(emote.frameInterval, 0.42)
+        XCTAssertNil(emote.bubbleKey)
 
         let thrown = pack.presentation(for: .thrown)
         XCTAssertEqual(thrown.frames, [.air_tumble])
@@ -268,11 +269,13 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(notch.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])
         XCTAssertEqual(notch.frameInterval, 0.65)
         XCTAssertTrue(notch.isUpsideDownNotch)
+        XCTAssertNil(notch.bubbleKey)
 
         let peekBack = pack.presentation(for: .peekBackIn)
         XCTAssertEqual(peekBack.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])
         XCTAssertEqual(peekBack.frameInterval, 0.65)
         XCTAssertTrue(peekBack.isUpsideDownNotch)
+        XCTAssertNil(peekBack.bubbleKey)
 
         let searchPerch = pack.presentation(for: .perchOnSearchBar(dummySearchBar))
         XCTAssertEqual(searchPerch.frames, [.search_hang_0, .search_hang_1])

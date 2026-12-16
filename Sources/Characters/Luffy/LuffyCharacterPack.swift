@@ -82,8 +82,7 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             return IntentPresentation(
                 primarySprite: .idle_hat_adjust,
                 frames: [.idle_hat_adjust, .idle_shadow_punch, .idle_stand],
-                frameInterval: 0.42,
-                bubbleKey: "playfulEmote"
+                frameInterval: 0.42
             )
         case .thrown:
             return IntentPresentation(
@@ -260,7 +259,6 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 primarySprite: .notch_head_0,
                 frames: [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3],
                 frameInterval: 0.65,
-                bubbleKey: "peekFromNotch",
                 isUpsideDownNotch: true
             )
         case .remoteClipboardCaught:
