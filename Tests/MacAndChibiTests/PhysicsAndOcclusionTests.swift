@@ -1,0 +1,220 @@
+import XCTest
+import CoreGraphics
+import MacAndChibiCore
+@testable import MacAndChibiEngine
+
+final class PhysicsAndOcclusionTests: XCTestCase {
+    // MARK: - ThrowVelocityTracker (3-Finger Drag Flick & Lift)
+
+    func testThrowVelocityTrackerPreservesFlickAcrossTrackpadThreeFingerLiftPause() {
+        var tracker = ThrowVelocityTracker()
+        tracker.reset()
+
+        // Simulate 3-finger flick right and upward across 80ms (~1400 pt/s, ~1000 pt/s)
+        tracker.record(point: CGPoint(x: 200, y: 120), time: 10.000)
+        tracker.record(point: CGPoint(x: 224, y: 138), time: 10.016)
+        tracker.record(point: CGPoint(x: 252, y: 160), time: 10.032)
+        tracker.record(point: CGPoint(x: 284, y: 184), time: 10.048)
+        tracker.record(point: CGPoint(x: 318, y: 208), time: 10.064)
+        tracker.record(point: CGPoint(x: 350, y: 230), time: 10.080)
+
+        XCTAssertEqual(tracker.lastMotionTime, 10.080, accuracy: 0.0001)
+        XCTAssertTrue(tracker.isAbruptFlickRelease(), "Sudden stop at high speed should be detected as abrupt flick release")
+
+        // Even after 0.8s macOS virtual-drag release delay, 3-finger pause tolerance preserves throw momentum
+        let delayedVelocity = tracker.computeReleaseVelocity(releaseTime: 10.880, pauseTolerance: 1.25)
+        XCTAssertGreaterThan(delayedVelocity.dx, 900.0)
+        XCTAssertGreaterThan(delayedVelocity.dy, 600.0)
+    }
+
+    func testThrowVelocityTrackerDistinguishesSlowDeliberateStopFromFlick() {
+        var tracker = ThrowVelocityTracker()
+        tracker.reset()
+
+        // Drag then decelerate gently to a hold
+        tracker.record(point: CGPoint(x: 200, y: 120), time: 20.000)
+        tracker.record(point: CGPoint(x: 240, y: 140), time: 20.030)
+        tracker.record(point: CGPoint(x: 246, y: 143), time: 20.060)
+        tracker.record(point: CGPoint(x: 248, y: 144), time: 20.095)
+        tracker.record(point: CGPoint(x: 249, y: 144), time: 20.130)
+
+        XCTAssertFalse(tracker.isAbruptFlickRelease(), "Smooth deceleration should not look like an abrupt flick")
+    }
+
+    // MARK: - PhysicsEngine Impact-Only Sparks & Notch / Parkour Motion
+
+    @MainActor
+    func testThrownEmitsImpactSparksOnlyOnWallCeilingOrFloorCollisions() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            playableFrame: CGRect(x: 0, y: 40, width: 1200, height: 735)
+        )
+        let world = WorldState(screen: screen)
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 600, y: 400), characterSize: 68)
+        let presentation = IntentPresentation(primarySprite: .air_tumble)
+
+        // Start a throw upward/right in open air (far from walls/floor/ceiling)
+        physics.beginDrag(at: CGPoint(x: 600, y: 400))
+        physics.endDrag(
+            at: CGPoint(x: 600, y: 400),
+            releaseVelocity: CGVector(dx: 550, dy: 240),
+            world: world
+        )
+
+        // Step while purely airborne in center of screen — zero impact sparks!
+        for _ in 0..<8 {
+            physics.step(dt: 1.0 / 60.0, intent: .thrown, presentation: presentation, world: world)
+            XCTAssertEqual(physics.impactBurstNonce, 0, "Airborne fall/arc must never emit impact sparks")
+        }
+
+        // Now throw hard into the right wall — impact sparks MUST fire!
+        let nonceBeforeWall = physics.impactBurstNonce
+        physics.beginDrag(at: CGPoint(x: 1120, y: 380))
+        physics.endDrag(
+            at: CGPoint(x: 1120, y: 380),
+            releaseVelocity: CGVector(dx: 1400, dy: 120),
+            world: world
+        )
+        for _ in 0..<12 {
+            physics.step(dt: 1.0 / 60.0, intent: .thrown, presentation: presentation, world: world)
+        }
+        XCTAssertGreaterThan(physics.impactBurstNonce, nonceBeforeWall, "Wall collision must emit impact sparks")
+        XCTAssertLessThan(physics.velocity.dx, 0, "Right wall collision should rebound leftward")
+    }
+
+    @MainActor
+    func testNotchCatchProgressesThroughAllFourPhasesFlushToNotch() {
+        let notch = CGRect(x: 500, y: 765, width: 200, height: 35)
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1200, height: 725),
+            playableFrame: CGRect(x: 0, y: 40, width: 1200, height: 725),
+            notchRect: notch
+        )
+        let world = WorldState(screen: screen)
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 240, y: 40), characterSize: 68)
+        let notchPresentation = IntentPresentation(primarySprite: .notch_head_0, isUpsideDownNotch: true)
+
+        var seenPhases: [NotchPhase] = []
+        for _ in 0..<90 {
+            physics.step(dt: 1.0 / 60.0, intent: .peekFromNotch, presentation: notchPresentation, world: world)
+            if seenPhases.last != physics.notchPhase {
+                seenPhases.append(physics.notchPhase)
+            }
+        }
+
+        XCTAssertEqual(
+            seenPhases,
+            [.aimAndShoot, .tensionPull, .slingshotClimb, .peekOut],
+            "Notch catch should animate cleanly through all 4 elastic phases without teleporting"
+        )
+        XCTAssertEqual(physics.position.x, notch.midX, accuracy: 2.0)
+        XCTAssertEqual(physics.position.y, notch.minY - 68, accuracy: 2.0, "Notch peek head should align flush against notch.minY")
+
+        // Exiting notch launches Luffy into a falling/tumbling arc off the notch
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        XCTAssertTrue(physics.isThrown)
+        XCTAssertTrue(physics.isFalling)
+    }
+
+    @MainActor
+    func testWallParkourMenuBarHangAndRubberHopsStayWithinBounds() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            playableFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            isMenuBarVisible: true
+        )
+        let world = WorldState(screen: screen)
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 600, y: 40), characterSize: 68)
+
+        // 1. Wall Jump Bounce onto right edge -> kicks off across screen with sparks
+        let initialBurstNonce = physics.impactBurstNonce
+        let wallPres = IntentPresentation(primarySprite: .jump_up, usesRubberArm: true)
+        var kickedOff = false
+        for _ in 0..<80 {
+            physics.step(dt: 1.0 / 60.0, intent: .wallJumpBounce(side: .right), presentation: wallPres, world: world)
+            if physics.isThrown && physics.velocity.dx < -100 {
+                kickedOff = true
+            }
+        }
+        XCTAssertTrue(kickedOff, "Right wall jump bounce should launch leftward off the right wall")
+        XCTAssertGreaterThan(physics.impactBurstNonce, initialBurstNonce, "Wall kick impact should emit burst")
+
+        // Reset to grounded
+        for _ in 0..<180 {
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        }
+
+        // 2. Wall Cling on left wall -> clings cleanly to left boundary
+        let clingPres = IntentPresentation(primarySprite: .wall_cling, usesRubberArm: true)
+        for _ in 0..<60 {
+            physics.step(dt: 1.0 / 60.0, intent: .wallCling(side: .left), presentation: clingPres, world: world)
+        }
+        XCTAssertTrue(physics.isWallClinging)
+        XCTAssertEqual(physics.wallClingSide, .left)
+        XCTAssertEqual(physics.position.x, screen.playableFrame.minX + 34, accuracy: 2.0)
+
+        // Settle the exit push-off jump from wallCling back onto the floor
+        for _ in 0..<180 {
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        }
+
+        // 3. Menu Bar Hang Play -> hangs below top edge of playableFrame and drops when finished
+        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
+        for _ in 0..<60 {
+            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 400), presentation: hangPres, world: world)
+        }
+        XCTAssertTrue(physics.isMenuBarPlayHanging)
+        XCTAssertEqual(physics.position.x, 400, accuracy: 2.0)
+        XCTAssertEqual(physics.position.y, screen.playableFrame.maxY - 68, accuracy: 2.0)
+
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        XCTAssertTrue(physics.isThrown && physics.isFalling, "Exiting menuBarHangPlay should release into a lively drop")
+
+        for _ in 0..<180 {
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        }
+
+        // 4. Rubber Bounce Hop -> travels toward target X within playableFrame
+        let hopStartX = physics.position.x
+        let hopTargetX: CGFloat = hopStartX < 600 ? 920 : 280
+        let hopPres = IntentPresentation(primarySprite: .jump_up)
+        for _ in 0..<240 {
+            physics.step(dt: 1.0 / 60.0, intent: .rubberBounceHop(targetX: hopTargetX), presentation: hopPres, world: world)
+        }
+        XCTAssertLessThan(abs(physics.position.x - hopTargetX), 60.0, "Rubber bounce hop should cover horizontal distance toward targetX")
+    }
+
+    // MARK: - WindowSensor Z-Order Occlusion
+
+    @MainActor
+    func testWindowSensorComputeVisibleTopSpanOcclusion() {
+        let playable = CGRect(x: 0, y: 40, width: 1440, height: 830)
+        let target = CGRect(x: 100, y: 180, width: 600, height: 420) // maxY = 600
+
+        // No occluders -> full margin-inset span [116, 684]
+        let unoccluded = WindowSensor.computeVisibleTopSpan(for: target, playableFrame: playable, occludingRects: [])
+        XCTAssertNotNil(unoccluded)
+        XCTAssertEqual(unoccluded!.lowerBound, 116, accuracy: 0.5)
+        XCTAssertEqual(unoccluded!.upperBound, 684, accuracy: 0.5)
+
+        // Occluder covers the left half of the title bar -> remaining right span [506, 684] >= 100pt
+        let partialOccluder = CGRect(x: 60, y: 200, width: 440, height: 450) // maxX = 500
+        let partialSpan = WindowSensor.computeVisibleTopSpan(for: target, playableFrame: playable, occludingRects: [partialOccluder])
+        XCTAssertNotNil(partialSpan)
+        XCTAssertEqual(partialSpan!.lowerBound, 506, accuracy: 0.5)
+        XCTAssertEqual(partialSpan!.upperBound, 684, accuracy: 0.5)
+
+        // Completely occluded window -> nil
+        let fullOccluder = CGRect(x: 80, y: 100, width: 700, height: 600)
+        let hiddenSpan = WindowSensor.computeVisibleTopSpan(for: target, playableFrame: playable, occludingRects: [fullOccluder])
+        XCTAssertNil(hiddenSpan)
+
+        // Sliver narrower than 100pt -> nil
+        let almostFullOccluder = CGRect(x: 80, y: 150, width: 530, height: 500) // maxX = 610 -> [616, 684] = 68pt < 100pt
+        let tooNarrow = WindowSensor.computeVisibleTopSpan(for: target, playableFrame: playable, occludingRects: [almostFullOccluder])
+        XCTAssertNil(tooNarrow)
+    }
+}

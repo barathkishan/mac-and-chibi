@@ -90,6 +90,7 @@ internal final class WindowSensor {
 
         var windows: [WindowInfo] = []
         var layer0Entries: [Layer0WindowEntry] = []
+        var occludingLayer0Rects: [CGRect] = []
         var searchBarFrame: CGRect?
         var assignedFrontmost = false
 
@@ -140,7 +141,13 @@ internal final class WindowSensor {
                 continue
             }
 
-            guard appKitFrame.width >= 260, appKitFrame.height >= 140 else { continue }
+            let canOcclude = appKitFrame.width >= 80 && appKitFrame.height >= 60
+            guard appKitFrame.width >= 260, appKitFrame.height >= 140 else {
+                if canOcclude {
+                    occludingLayer0Rects.append(appKitFrame)
+                }
+                continue
+            }
 
             layer0Entries.append(Layer0WindowEntry(pid: pid, frame: appKitFrame))
 
@@ -154,15 +161,26 @@ internal final class WindowSensor {
                 isFrontmost = false
             }
 
+            let visibleSpan = Self.computeVisibleTopSpan(
+                for: appKitFrame,
+                playableFrame: screenGeometry.playableFrame,
+                occludingRects: occludingLayer0Rects
+            )
+
             windows.append(
                 WindowInfo(
                     windowID: windowID,
                     ownerName: ownerName.isEmpty ? (appsByPID[pid]?.localizedName ?? "App") : ownerName,
                     bundleID: bundleID,
                     appKitFrame: appKitFrame,
-                    isFrontmost: isFrontmost
+                    isFrontmost: isFrontmost,
+                    isTopEdgeVisible: visibleSpan != nil,
+                    visibleTopSpanMinX: visibleSpan?.lowerBound,
+                    visibleTopSpanMaxX: visibleSpan?.upperBound
                 )
             )
+
+            occludingLayer0Rects.append(appKitFrame)
         }
 
         let isFullScreenActive = detectFullScreen(
@@ -665,6 +683,56 @@ internal final class WindowSensor {
         }
 
         return false
+    }
+
+    /// Computes the widest non-occluded horizontal span along a window's top edge,
+    /// clipped to `playableFrame` and subtracting higher Z-order windows that overlap its titlebar strip.
+    static func computeVisibleTopSpan(
+        for frame: CGRect,
+        playableFrame: CGRect,
+        occludingRects: [CGRect]
+    ) -> ClosedRange<CGFloat>? {
+        let startX = max(frame.minX + 16, playableFrame.minX + 16)
+        let endX = min(frame.maxX - 16, playableFrame.maxX - 16)
+        guard endX - startX >= 100 else { return nil }
+
+        var visibleIntervals: [(CGFloat, CGFloat)] = [(startX, endX)]
+
+        for occ in occludingRects {
+            guard occ.minY <= frame.maxY + 24 && occ.maxY >= frame.maxY - 24 else {
+                continue
+            }
+
+            let cutMin = occ.minX - 6
+            let cutMax = occ.maxX + 6
+            var nextIntervals: [(CGFloat, CGFloat)] = []
+            nextIntervals.reserveCapacity(visibleIntervals.count + 1)
+
+            for (intervalMin, intervalMax) in visibleIntervals {
+                if cutMax <= intervalMin || cutMin >= intervalMax {
+                    nextIntervals.append((intervalMin, intervalMax))
+                    continue
+                }
+                if cutMin > intervalMin {
+                    nextIntervals.append((intervalMin, cutMin))
+                }
+                if cutMax < intervalMax {
+                    nextIntervals.append((cutMax, intervalMax))
+                }
+            }
+
+            visibleIntervals = nextIntervals
+            if visibleIntervals.isEmpty {
+                return nil
+            }
+        }
+
+        guard let best = visibleIntervals.max(by: { ($0.1 - $0.0) < ($1.1 - $1.0) }),
+              (best.1 - best.0) >= 100
+        else {
+            return nil
+        }
+        return best.0...best.1
     }
 
     private static func quartzToAppKit(_ quartzRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {

@@ -10,10 +10,12 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
         displayName: "Monkey D. Luffy",
         traversalStyle: .rubberSlingshot,
         personalityWeights: PersonalityWeights(
-            energyDecayRate: 0.9,
-            curiosityBias: 1.25,
-            playfulnessBias: 1.35,
-            napBias: 1.1
+            energyDecayRate: 0.75,
+            curiosityBias: 1.45,
+            playfulnessBias: 1.65,
+            napBias: 0.85,
+            acrobaticsBias: 1.75,
+            impulsivenessBias: 1.55
         ),
         menuBarIconName: "straw_hat"
     )
@@ -84,11 +86,48 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 frames: [.idle_hat_adjust, .idle_shadow_punch, .idle_stand],
                 frameInterval: 0.42
             )
+        case .wallJumpBounce:
+            return IntentPresentation(
+                primarySprite: .jump_up,
+                frames: [.jump_crouch, .jump_up, .air_tumble],
+                frameInterval: 0.22,
+                particle: .none,
+                usesRubberArm: true
+            )
+        case .wallCling:
+            return IntentPresentation(
+                primarySprite: .wall_cling,
+                frames: [.wall_cling],
+                particle: .none,
+                usesRubberArm: true
+            )
+        case .menuBarHangPlay:
+            return IntentPresentation(
+                primarySprite: .monkey_hang_0,
+                frames: [.monkey_hang_0, .monkey_hang_1],
+                frameInterval: 0.36,
+                particle: .none,
+                usesRubberArm: true
+            )
+        case .rubberBounceHop:
+            return IntentPresentation(
+                primarySprite: .jump_up,
+                frames: [.jump_crouch, .jump_up],
+                frameInterval: 0.22,
+                particle: .none
+            )
+        case .playfulStretch:
+            return IntentPresentation(
+                primarySprite: .rubber_stretch,
+                frames: [.rubber_stretch, .idle_hat_adjust, .idle_shadow_punch],
+                frameInterval: 0.46,
+                particle: .none
+            )
         case .thrown:
             return IntentPresentation(
                 primarySprite: .air_tumble,
                 frames: [.air_tumble],
-                particle: .impactBurst
+                particle: .none
             )
         case .perchOnWindow:
             return IntentPresentation(

@@ -10,6 +10,11 @@ public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case strollTo
     case sprintTo
     case playfulEmote
+    case wallJumpBounce
+    case wallCling
+    case menuBarHangPlay
+    case rubberBounceHop
+    case playfulStretch
     case thrown
     case perchOnWindow
     case nap
@@ -58,6 +63,11 @@ public extension CompanionIntent {
         case .strollTo: return .strollTo
         case .sprintTo: return .sprintTo
         case .playfulEmote: return .playfulEmote
+        case .wallJumpBounce: return .wallJumpBounce
+        case .wallCling: return .wallCling
+        case .menuBarHangPlay: return .menuBarHangPlay
+        case .rubberBounceHop: return .rubberBounceHop
+        case .playfulStretch: return .playfulStretch
         case .thrown: return .thrown
         case .perchOnWindow: return .perchOnWindow
         case .nap: return .nap
@@ -150,7 +160,7 @@ public struct CooldownMemory: Sendable, Equatable {
     public var sleepyNightOverride: TimedIntentOverride?
 
     private let maxWindowHistoryCount = 6
-    private let maxAutonomousHistoryCount = 6
+    private let maxAutonomousHistoryCount = 8
 
     public init() {}
 

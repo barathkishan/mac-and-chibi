@@ -1,6 +1,12 @@
 import Foundation
 import CoreGraphics
 
+/// Screen edge side for wall interactions and parkour.
+public enum ScreenSide: String, Sendable, Equatable, Codable {
+    case left
+    case right
+}
+
 /// Anchor position in the macOS menu bar for spatial reactions.
 public enum MenuBarAnchor: Sendable, Equatable {
     case batteryIcon
@@ -14,6 +20,11 @@ public enum CompanionIntent: Sendable, Equatable {
     case strollTo(x: CGFloat)
     case sprintTo(x: CGFloat)
     case playfulEmote
+    case wallJumpBounce(side: ScreenSide)
+    case wallCling(side: ScreenSide)
+    case menuBarHangPlay(x: CGFloat)
+    case rubberBounceHop(targetX: CGFloat)
+    case playfulStretch
     case thrown
     case perchOnWindow(WindowInfo)
     case nap

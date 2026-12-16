@@ -54,6 +54,8 @@ public struct BrainDrives: Sendable, Equatable {
         let curiosityBias = Self.sanitizedBias(weights.curiosityBias)
         let playfulnessBias = Self.sanitizedBias(weights.playfulnessBias)
         let napBias = Self.sanitizedBias(weights.napBias)
+        let acrobaticsBias = Self.sanitizedBias(weights.acrobaticsBias)
+        let impulsivenessBias = Self.sanitizedBias(weights.impulsivenessBias)
 
         let isLateNight = world.currentHour >= 1 && world.currentHour < 5
         let isHot = world.thermal == .serious || world.thermal == .critical
@@ -89,6 +91,8 @@ public struct BrainDrives: Sendable, Equatable {
             let curiosityTarget = computeCuriosityTarget(
                 world: world,
                 curiosityBias: curiosityBias,
+                acrobaticsBias: acrobaticsBias,
+                impulsivenessBias: impulsivenessBias,
                 isLateNight: isLateNight
             )
             let curiosityRate = 0.06 + 0.04 * min(curiosityBias, 2.0)
@@ -97,6 +101,8 @@ public struct BrainDrives: Sendable, Equatable {
             let playTarget = computePlayfulnessTarget(
                 world: world,
                 playfulnessBias: playfulnessBias,
+                acrobaticsBias: acrobaticsBias,
+                impulsivenessBias: impulsivenessBias,
                 isHot: isHot
             )
             let playRate = world.isMusicPlaying ? 0.18 : (0.05 + 0.03 * min(playfulnessBias, 2.0))
@@ -271,6 +277,8 @@ public struct BrainDrives: Sendable, Equatable {
     private func computeCuriosityTarget(
         world: WorldState,
         curiosityBias: Double,
+        acrobaticsBias: Double,
+        impulsivenessBias: Double,
         isLateNight: Bool
     ) -> Double {
         var target = 0.30 * min(curiosityBias, 2.5)
@@ -283,6 +291,8 @@ public struct BrainDrives: Sendable, Equatable {
         if world.searchBarFrame != nil {
             target += 0.15 * min(curiosityBias, 2.0)
         }
+        target += 0.08 * min(max(acrobaticsBias - 1.0, 0.0), 1.5)
+        target *= (0.85 + 0.15 * min(max(impulsivenessBias, 0.7), 1.6))
         if world.isDeepWorkTyping {
             target *= 0.45
         }
@@ -296,6 +306,8 @@ public struct BrainDrives: Sendable, Equatable {
     private func computePlayfulnessTarget(
         world: WorldState,
         playfulnessBias: Double,
+        acrobaticsBias: Double,
+        impulsivenessBias: Double,
         isHot: Bool
     ) -> Double {
         var target = 0.32 * min(playfulnessBias, 2.5)
@@ -305,6 +317,8 @@ public struct BrainDrives: Sendable, Equatable {
         if world.continuousActiveSeconds > 1200 && !world.isDeepWorkTyping {
             target += 0.10 * min(playfulnessBias, 1.5)
         }
+        target += 0.08 * min(max(acrobaticsBias - 1.0, 0.0), 1.5)
+        target *= (0.82 + 0.18 * min(max(impulsivenessBias, 0.7), 1.6))
         if world.isDeepWorkTyping {
             target *= 0.30
         }

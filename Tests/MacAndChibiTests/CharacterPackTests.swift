@@ -45,10 +45,12 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(
             pack.personalityWeights,
             PersonalityWeights(
-                energyDecayRate: 0.9,
-                curiosityBias: 1.25,
-                playfulnessBias: 1.35,
-                napBias: 1.1
+                energyDecayRate: 0.75,
+                curiosityBias: 1.45,
+                playfulnessBias: 1.65,
+                napBias: 0.85,
+                acrobaticsBias: 1.75,
+                impulsivenessBias: 1.55
             )
         )
         XCTAssertEqual(pack.menuBarIconName, "straw_hat")
@@ -62,9 +64,9 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(decoded["celebrateMilestoneRare"], ["Shishishi!! Gear 5!"])
     }
 
-    func testLuffyCharacterPackResolvesAll52SpritePaths() throws {
+    func testLuffyCharacterPackResolvesAll56SpritePaths() throws {
         let pack = LuffyCharacterPack()
-        XCTAssertEqual(CharacterSpriteID.allCases.count, 52)
+        XCTAssertEqual(CharacterSpriteID.allCases.count, 56)
 
         for sprite in CharacterSpriteID.allCases {
             let url = try XCTUnwrap(pack.spriteURL(for: sprite), "Missing URL for sprite \(sprite.rawValue)")
@@ -179,6 +181,11 @@ final class CharacterPackTests: XCTestCase {
             .strollTo(x: 320),
             .sprintTo(x: 640),
             .playfulEmote,
+            .wallJumpBounce(side: .left),
+            .wallCling(side: .right),
+            .menuBarHangPlay(x: 420),
+            .rubberBounceHop(targetX: 600),
+            .playfulStretch,
             .thrown,
             .perchOnWindow(dummyWindow),
             .nap,
@@ -263,7 +270,36 @@ final class CharacterPackTests: XCTestCase {
 
         let thrown = pack.presentation(for: .thrown)
         XCTAssertEqual(thrown.frames, [.air_tumble])
-        XCTAssertEqual(thrown.particle, .impactBurst)
+        XCTAssertEqual(thrown.particle, .none)
+
+        // Verify v4 parkour, wall cling, menu bar hang, rubber hop & stretch are silent (bubbleKey == nil)
+        let wallBounce = pack.presentation(for: .wallJumpBounce(side: .left))
+        XCTAssertEqual(wallBounce.frames, [.jump_crouch, .jump_up, .air_tumble])
+        XCTAssertTrue(wallBounce.usesRubberArm)
+        XCTAssertEqual(wallBounce.particle, .none)
+        XCTAssertNil(wallBounce.bubbleKey)
+
+        let wallCling = pack.presentation(for: .wallCling(side: .right))
+        XCTAssertEqual(wallCling.frames, [.wall_cling])
+        XCTAssertTrue(wallCling.usesRubberArm)
+        XCTAssertEqual(wallCling.particle, .none)
+        XCTAssertNil(wallCling.bubbleKey)
+
+        let menuHang = pack.presentation(for: .menuBarHangPlay(x: 420))
+        XCTAssertEqual(menuHang.frames, [.monkey_hang_0, .monkey_hang_1])
+        XCTAssertTrue(menuHang.usesRubberArm)
+        XCTAssertEqual(menuHang.particle, .none)
+        XCTAssertNil(menuHang.bubbleKey)
+
+        let rubberHop = pack.presentation(for: .rubberBounceHop(targetX: 600))
+        XCTAssertEqual(rubberHop.frames, [.jump_crouch, .jump_up])
+        XCTAssertEqual(rubberHop.particle, .none)
+        XCTAssertNil(rubberHop.bubbleKey)
+
+        let playfulStretch = pack.presentation(for: .playfulStretch)
+        XCTAssertEqual(playfulStretch.frames, [.rubber_stretch, .idle_hat_adjust, .idle_shadow_punch])
+        XCTAssertEqual(playfulStretch.particle, .none)
+        XCTAssertNil(playfulStretch.bubbleKey)
 
         let notch = pack.presentation(for: .peekFromNotch)
         XCTAssertEqual(notch.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])

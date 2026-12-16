@@ -987,4 +987,101 @@ final class BrainTests: XCTestCase {
         )
         XCTAssertLessThan(idleCount, totalTicks / 3, "Companion should not sit idle excessively")
     }
+
+    func testWindowPerchAcceptsVisibleUnoccludedSideBySideWindowAndRejectsOccluded() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1440, height: 805),
+            playableFrame: CGRect(x: 0, y: 70, width: 1440, height: 805)
+        )
+        // Frontmost window is maximized (unperchable itself), leaving a side-by-side non-frontmost
+        // window whose top edge IS visible (isTopEdgeVisible: true) and a third hidden window
+        // whose top edge is completely occluded (isTopEdgeVisible: false).
+        let visibleSideWindow = WindowInfo(
+            windowID: 101,
+            ownerName: "Notes",
+            appKitFrame: CGRect(x: 820, y: 180, width: 520, height: 420),
+            isFrontmost: false,
+            isTopEdgeVisible: true,
+            visibleTopSpanMinX: 836,
+            visibleTopSpanMaxX: 1324
+        )
+        let occludedBackgroundWindow = WindowInfo(
+            windowID: 102,
+            ownerName: "Terminal",
+            appKitFrame: CGRect(x: 120, y: 160, width: 600, height: 460),
+            isFrontmost: false,
+            isTopEdgeVisible: false
+        )
+
+        let brain = makeBrain(
+            weights: PersonalityWeights(
+                curiosityBias: 3.0,
+                playfulnessBias: 0.6,
+                napBias: 0.1,
+                acrobaticsBias: 1.2,
+                impulsivenessBias: 1.0
+            ),
+            drives: BrainDrives(energy: 0.9, curiosity: 0.95, playfulness: 0.5, focusRespect: 0.05, sleepiness: 0.05),
+            seed: 77
+        )
+
+        var perchedOnVisibleSide = false
+        for sec in stride(from: 0.0, through: 240.0, by: 3.0) {
+            let intent = brain.tick(
+                world: WorldState(screen: screen, windows: [occludedBackgroundWindow, visibleSideWindow]),
+                now: t(sec)
+            )
+            if case .perchOnWindow(let win) = intent {
+                XCTAssertNotEqual(win.windowID, occludedBackgroundWindow.windowID, "Must never perch on occluded background window")
+                if win.windowID == visibleSideWindow.windowID {
+                    perchedOnVisibleSide = true
+                }
+            }
+        }
+        XCTAssertTrue(perchedOnVisibleSide, "Should perch on visible non-occluded side-by-side window")
+    }
+
+    func testAutonomousRepertoireIncludesWallParkourMenuBarHangAndRubberHops() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1512, height: 904),
+            playableFrame: CGRect(x: 10, y: 40, width: 1492, height: 904),
+            notchRect: CGRect(x: 652, y: 944, width: 208, height: 38),
+            batteryAnchorX: 1400,
+            wifiAnchorX: 1365,
+            menuBarHeight: 38,
+            isMenuBarVisible: true
+        )
+        let world = WorldState(screen: screen)
+        let brain = makeBrain(
+            weights: PersonalityWeights(
+                energyDecayRate: 0.75,
+                curiosityBias: 1.45,
+                playfulnessBias: 1.65,
+                napBias: 0.85,
+                acrobaticsBias: 1.75,
+                impulsivenessBias: 1.55
+            ),
+            drives: BrainDrives(energy: 0.92, curiosity: 0.82, playfulness: 0.90, focusRespect: 0.10, sleepiness: 0.05),
+            seed: 909
+        )
+
+        var observed: Set<BehaviorCategory> = []
+        for sec in stride(from: 0.0, through: 900.0, by: 2.5) {
+            let intent = brain.tick(world: world, now: t(sec))
+            observed.insert(intent.behaviorCategory)
+        }
+
+        let expectedV4: [BehaviorCategory] = [
+            .wallJumpBounce,
+            .wallCling,
+            .menuBarHangPlay,
+            .rubberBounceHop,
+            .playfulStretch
+        ]
+        for category in expectedV4 {
+            XCTAssertTrue(observed.contains(category), "Expected autonomous v4 repertoire to include \(category); observed=\(observed)")
+        }
+    }
 }

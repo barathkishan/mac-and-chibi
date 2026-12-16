@@ -46,19 +46,28 @@ public struct WindowInfo: Sendable, Equatable {
     public var bundleID: String?
     public var appKitFrame: CGRect
     public var isFrontmost: Bool
+    public var isTopEdgeVisible: Bool
+    public var visibleTopSpanMinX: CGFloat?
+    public var visibleTopSpanMaxX: CGFloat?
 
     public init(
         windowID: UInt32,
         ownerName: String,
         bundleID: String? = nil,
         appKitFrame: CGRect,
-        isFrontmost: Bool = false
+        isFrontmost: Bool = false,
+        isTopEdgeVisible: Bool? = nil,
+        visibleTopSpanMinX: CGFloat? = nil,
+        visibleTopSpanMaxX: CGFloat? = nil
     ) {
         self.windowID = windowID
         self.ownerName = ownerName
         self.bundleID = bundleID
         self.appKitFrame = appKitFrame
         self.isFrontmost = isFrontmost
+        self.isTopEdgeVisible = isTopEdgeVisible ?? isFrontmost
+        self.visibleTopSpanMinX = visibleTopSpanMinX
+        self.visibleTopSpanMaxX = visibleTopSpanMaxX
     }
 }
 

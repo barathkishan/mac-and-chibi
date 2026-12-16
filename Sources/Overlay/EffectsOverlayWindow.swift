@@ -260,6 +260,7 @@ private final class EffectsCanvasView: NSView {
     private var lastEffectsDirtyRect: CGRect = .null
     private var previousParticleKind: ParticleKind = .none
     private var previousAnchorX: CGFloat?
+    private var lastImpactBurstNonce: UInt64 = 0
 
     // Drag-hover anticipation & drop-completed shockwave state
     private var isDragHoveringContent: Bool = false
@@ -317,7 +318,9 @@ private final class EffectsCanvasView: NSView {
         triggersIncomingParcelArc: Bool,
         intentElapsed: TimeInterval,
         isDragHoveringContent: Bool,
-        isClipboardCaughtSignal: Bool
+        isClipboardCaughtSignal: Bool,
+        impactBurstNonce: UInt64 = 0,
+        localImpactPoint: CGPoint? = nil
     ) {
         self.animationTime += max(0, dt)
         self.characterSize = characterSize
@@ -329,6 +332,7 @@ private final class EffectsCanvasView: NSView {
             spawnAccumulator = 0
             previousParticleKind = .none
             previousAnchorX = nil
+            lastImpactBurstNonce = impactBurstNonce
             isParcelActive = false
             parcelElapsed = 0
             lastCallerIntentElapsed = 0
@@ -342,6 +346,13 @@ private final class EffectsCanvasView: NSView {
         } else {
             self.isDragHoveringContent = isDragHoveringContent
             self.dragHoverAnchor = characterLocalBottomCenter
+
+            if impactBurstNonce != lastImpactBurstNonce {
+                lastImpactBurstNonce = impactBurstNonce
+                if let pt = localImpactPoint {
+                    spawnImpactBurst(at: pt, size: characterSize)
+                }
+            }
 
             updateDropShockwave(
                 dt: dt,
@@ -474,6 +485,26 @@ private final class EffectsCanvasView: NSView {
         if parcelElapsed >= Self.parcelArcDuration && !hasParcelBurst {
             hasParcelBurst = true
             spawnParcelCatchBurst(at: parcelEndPoint, size: characterSize)
+        }
+    }
+
+    private func spawnImpactBurst(at center: CGPoint, size: CGFloat) {
+        let count = 6
+        for i in 0..<count {
+            let angle = (CGFloat(i) / CGFloat(count)) * (.pi * 2) + CGFloat.random(in: -0.22...0.22)
+            let speed = CGFloat.random(in: 60...115)
+            particles.append(
+                EffectParticle(
+                    kind: .impactBurst,
+                    position: center,
+                    velocity: CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed),
+                    age: 0,
+                    lifetime: Double.random(in: 0.24...0.36),
+                    baseSize: max(9, size * 0.18),
+                    phase: CGFloat.random(in: 0...6.28),
+                    glyph: ""
+                )
+            )
         }
     }
 
@@ -753,7 +784,7 @@ private final class EffectsCanvasView: NSView {
         var rect = CGRect.null
         if let start = rubberArmStart, let end = rubberArmEnd {
             let length = hypot(end.x - start.x, end.y - start.y)
-            let whipAmp = min(14.0, max(3.0, length * 0.055))
+            let whipAmp = min(20.0, max(3.5, length * 0.085))
             let pad = max(28, characterSize * 0.46) + whipAmp
             let armRect = CGRect(
                 x: min(start.x, end.x) - pad,
@@ -927,8 +958,9 @@ private final class EffectsCanvasView: NSView {
         let ny = ux
 
         // High-frequency perpendicular whip oscillation along a smooth cubic S-curve
-        let whipAmplitude = min(14.0, max(2.5, length * 0.055))
-        let wave = sin(CGFloat(animationTime) * 26.0) * whipAmplitude
+        let whipAmplitude = min(16.0, max(3.0, length * 0.065))
+        let wave = sin(CGFloat(animationTime) * 32.0) * whipAmplitude
+            + sin(CGFloat(animationTime) * 52.0) * (whipAmplitude * 0.25)
         let sag = min(10.0, length * 0.04)
 
         let c1 = CGPoint(
@@ -962,8 +994,8 @@ private final class EffectsCanvasView: NSView {
             let px = -ty
             let py = tx
 
-            // Slight mid-stretch pinch and tapered wrist leading into the fist
-            let stretchFactor = 1.0 - 0.16 * sin(t * .pi)
+            // Elastic mid-stretch pinch and tapered wrist leading into the fist
+            let stretchFactor = 1.0 - min(0.30, length / 900.0) * sin(t * .pi)
             let wristTaper = 1.0 - 0.44 * pow(t, 1.35)
             let hw = baseHalfWidth * stretchFactor * wristTaper
 
@@ -1370,7 +1402,9 @@ public final class EffectsOverlayWindow: NSPanel {
         intentElapsed: TimeInterval = 0,
         isDragHoveringContent: Bool = false,
         visualTopRatio: CGFloat = 0.86,
-        visualBottomRatio: CGFloat = 0.0
+        visualBottomRatio: CGFloat = 0.0,
+        impactBurstNonce: UInt64 = 0,
+        impactBurstPoint: CGPoint? = nil
     ) {
         // Keep click-through strictly enforced at all times.
         if !ignoresMouseEvents {
@@ -1402,6 +1436,9 @@ public final class EffectsOverlayWindow: NSPanel {
         let localArmEnd = rubberArmEnd.map {
             CGPoint(x: $0.x - origin.x, y: $0.y - origin.y)
         }
+        let localImpactPoint = impactBurstPoint.map {
+            CGPoint(x: $0.x - origin.x, y: $0.y - origin.y)
+        }
 
         let normalizedBubble = bubbleText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let autoParcel = (particle == .sparkles) && normalizedBubble.contains("phone")
@@ -1423,7 +1460,9 @@ public final class EffectsOverlayWindow: NSPanel {
             triggersIncomingParcelArc: effectiveParcelArc,
             intentElapsed: intentElapsed,
             isDragHoveringContent: !isHidden && isDragHoveringContent,
-            isClipboardCaughtSignal: isClipboardCaughtSignal
+            isClipboardCaughtSignal: isClipboardCaughtSignal,
+            impactBurstNonce: impactBurstNonce,
+            localImpactPoint: localImpactPoint
         )
 
         updateBubble(

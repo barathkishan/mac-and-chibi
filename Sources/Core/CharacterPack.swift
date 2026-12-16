@@ -55,6 +55,10 @@ public enum CharacterSpriteID: String, CaseIterable, Sendable, Codable {
     case search_hang_1
     case fall_straight
     case drop_ready
+    case monkey_hang_0
+    case monkey_hang_1
+    case wall_cling
+    case rubber_stretch
 }
 
 /// Visual-only ambient particles rendered around the character.
@@ -85,17 +89,42 @@ public struct PersonalityWeights: Sendable, Codable, Equatable {
     public var curiosityBias: Double
     public var playfulnessBias: Double
     public var napBias: Double
+    public var acrobaticsBias: Double
+    public var impulsivenessBias: Double
+
+    private enum CodingKeys: String, CodingKey {
+        case energyDecayRate
+        case curiosityBias
+        case playfulnessBias
+        case napBias
+        case acrobaticsBias
+        case impulsivenessBias
+    }
 
     public init(
         energyDecayRate: Double = 1.0,
         curiosityBias: Double = 1.0,
         playfulnessBias: Double = 1.0,
-        napBias: Double = 1.0
+        napBias: Double = 1.0,
+        acrobaticsBias: Double = 1.0,
+        impulsivenessBias: Double = 1.0
     ) {
         self.energyDecayRate = energyDecayRate
         self.curiosityBias = curiosityBias
         self.playfulnessBias = playfulnessBias
         self.napBias = napBias
+        self.acrobaticsBias = acrobaticsBias
+        self.impulsivenessBias = impulsivenessBias
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.energyDecayRate = try container.decodeIfPresent(Double.self, forKey: .energyDecayRate) ?? 1.0
+        self.curiosityBias = try container.decodeIfPresent(Double.self, forKey: .curiosityBias) ?? 1.0
+        self.playfulnessBias = try container.decodeIfPresent(Double.self, forKey: .playfulnessBias) ?? 1.0
+        self.napBias = try container.decodeIfPresent(Double.self, forKey: .napBias) ?? 1.0
+        self.acrobaticsBias = try container.decodeIfPresent(Double.self, forKey: .acrobaticsBias) ?? 1.0
+        self.impulsivenessBias = try container.decodeIfPresent(Double.self, forKey: .impulsivenessBias) ?? 1.0
     }
 }
 

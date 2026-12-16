@@ -7,6 +7,7 @@ public enum CompanionMood: String, CaseIterable, Sendable, Equatable {
     case energetic
     case curious
     case playful
+    case adventurous
     case chill
 }
 
@@ -25,6 +26,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
     private var thrownStartedAt: Date?
     private var moodExpiresAt: Date?
     private var activeAutonomousDwell: AutonomousDwell?
+    private var lastWallSide: ScreenSide?
     private var rng: SeededPRNG
 
     public init(
@@ -677,6 +679,22 @@ public final class UtilityCompanionBrain: CompanionBrain {
             memory.recordAutonomousChoice(.strollTo, walkX: targetX)
         case .sprintTo(let targetX):
             memory.recordAutonomousChoice(.sprintTo, walkX: targetX)
+        case .rubberBounceHop(let targetX):
+            memory.recordAutonomousChoice(.rubberBounceHop, walkX: targetX)
+        case .wallJumpBounce(let side):
+            lastWallSide = side
+            memory.recordFired(.wallJumpBounce, cooldown: Constants.wallJumpBounceCooldown, at: now)
+            memory.recordAutonomousChoice(.wallJumpBounce)
+        case .wallCling(let side):
+            lastWallSide = side
+            memory.recordFired(.wallCling, cooldown: Constants.wallClingCooldown, at: now)
+            memory.recordAutonomousChoice(.wallCling)
+        case .menuBarHangPlay:
+            memory.recordFired(.menuBarHangPlay, cooldown: Constants.menuBarHangPlayCooldown, at: now)
+            memory.recordAutonomousChoice(.menuBarHangPlay)
+        case .playfulStretch:
+            memory.recordFired(.playfulStretch, cooldown: Constants.playfulStretchCooldown, at: now)
+            memory.recordAutonomousChoice(.playfulStretch)
         case .peekFromNotch:
             memory.recordFired(.peekFromNotch, cooldown: Constants.notchPeekCooldown, at: now)
             memory.recordAutonomousChoice(.peekFromNotch)
@@ -705,6 +723,16 @@ public final class UtilityCompanionBrain: CompanionBrain {
         case .sprintTo(let x):
             return .sprintTo(x: clampWalkX(x, inside: world.screen.playableFrame))
 
+        case .rubberBounceHop(let targetX):
+            return .rubberBounceHop(targetX: clampWalkX(targetX, inside: world.screen.playableFrame))
+
+        case .menuBarHangPlay(let x):
+            guard world.screen.isMenuBarVisible else { return nil }
+            return .menuBarHangPlay(x: clampWalkX(x, inside: world.screen.playableFrame))
+
+        case .wallJumpBounce, .wallCling, .playfulStretch:
+            return intent
+
         case .nap:
             guard world.idleSeconds >= 120.0 else { return nil }
             let threshold = (world.currentHour >= 1 && world.currentHour < 5) ? 0.50 : 0.60
@@ -718,16 +746,19 @@ public final class UtilityCompanionBrain: CompanionBrain {
     private func selectNextAutonomousIntent(world: WorldState, now: Date) -> CompanionIntent {
         let curiosityBias = sanitizedBias(characterWeights.curiosityBias)
         let playfulnessBias = sanitizedBias(characterWeights.playfulnessBias)
+        let acrobaticsBias = sanitizedBias(characterWeights.acrobaticsBias)
+        let impulsivenessBias = sanitizedBias(characterWeights.impulsivenessBias)
         let napBias = sanitizedBias(characterWeights.napBias)
 
         var candidates: [(intent: CompanionIntent, score: Double)] = []
 
-        // 1. Lively standing/blinking idle (low base score + heavy repetition penalty to prevent static sitting)
-        let idleRepetition = memory.repetitionPenalty(for: .idleSit) * 1.6
-            + (memory.recentAutonomousChoices.last == .idleSit ? 0.25 : 0.0)
-        let idleScore = 0.16
-            + (1.0 - drives.energy) * 0.20
-            + drives.focusRespect * 0.18
+        // 1. Lively standing/blinking idle (reduced by impulsiveness + heavy consecutive penalty)
+        let idleRepetition = memory.repetitionPenalty(for: .idleSit) * 1.8
+            + (memory.recentAutonomousChoices.last == .idleSit ? 0.30 : 0.0)
+        let idleBase = 0.13 / min(max(impulsivenessBias, 0.75), 1.6)
+        let idleScore = idleBase
+            + (1.0 - drives.energy) * 0.18
+            + drives.focusRespect * 0.16
             + drives.sleepiness * 0.14
             - drives.playfulness * 0.14
             + moodBias(for: .idleSit)
@@ -738,8 +769,8 @@ public final class UtilityCompanionBrain: CompanionBrain {
         let playable = world.screen.playableFrame
         if playable.width >= 80.0 {
             let strollX = pickWalkTargetX(in: playable)
-            let strollScore = 0.30
-                + drives.energy * 0.22
+            let strollScore = 0.28
+                + drives.energy * 0.20
                 + drives.curiosity * 0.18 * curiosityBias
                 + drives.playfulness * 0.14 * playfulnessBias
                 - drives.sleepiness * 0.22
@@ -750,8 +781,9 @@ public final class UtilityCompanionBrain: CompanionBrain {
 
             let sprintX = pickWalkTargetX(in: playable)
             let sprintScore = 0.24
-                + drives.energy * 0.34
-                + drives.playfulness * 0.28 * playfulnessBias
+                + drives.energy * 0.32
+                + drives.playfulness * 0.26 * playfulnessBias
+                + 0.06 * min(max(impulsivenessBias - 1.0, 0.0), 1.5)
                 - drives.sleepiness * 0.34
                 - drives.focusRespect * 0.25
                 + moodBias(for: .sprintTo)
@@ -759,9 +791,82 @@ public final class UtilityCompanionBrain: CompanionBrain {
             candidates.append((.sprintTo(x: sprintX), sprintScore))
         }
 
-        // 4. Playful micro-emote (cap adjust / shadow-punch / look around)
-        let emoteScore = 0.28
-            + drives.playfulness * 0.32 * playfulnessBias
+        // 4. Energetic bouncing hops across playableFrame
+        if playable.width >= 140.0 {
+            let hopX = pickWalkTargetX(in: playable)
+            let hopScore = 0.24
+                + drives.energy * 0.28
+                + drives.playfulness * 0.24 * playfulnessBias
+                + 0.16 * min(acrobaticsBias, 2.0)
+                + 0.06 * min(max(impulsivenessBias - 1.0, 0.0), 1.5)
+                - drives.sleepiness * 0.32
+                - drives.focusRespect * 0.24
+                + moodBias(for: .rubberBounceHop)
+                - memory.repetitionPenalty(for: .rubberBounceHop)
+            candidates.append((.rubberBounceHop(targetX: hopX), hopScore))
+        }
+
+        // 5. Wall-jump bounce off screen edges
+        if playable.width >= 220.0 && !memory.isOnCooldown(.wallJumpBounce, at: now) {
+            let side = pickScreenSide()
+            let wallJumpScore = 0.22
+                + drives.energy * 0.26
+                + drives.playfulness * 0.20 * playfulnessBias
+                + 0.20 * min(acrobaticsBias, 2.0)
+                + 0.06 * min(max(impulsivenessBias - 1.0, 0.0), 1.5)
+                - drives.sleepiness * 0.32
+                - drives.focusRespect * 0.24
+                + moodBias(for: .wallJumpBounce)
+                - memory.repetitionPenalty(for: .wallJumpBounce)
+            candidates.append((.wallJumpBounce(side: side), wallJumpScore))
+        }
+
+        // 6. Wall cling & edge lookout
+        if playable.width >= 220.0 && playable.height >= 220.0
+            && !memory.isOnCooldown(.wallCling, at: now) {
+            let side = pickScreenSide()
+            let wallClingScore = 0.21
+                + drives.curiosity * 0.26 * curiosityBias
+                + 0.20 * min(acrobaticsBias, 2.0)
+                + drives.energy * 0.14
+                - drives.sleepiness * 0.28
+                - drives.focusRespect * 0.20
+                + moodBias(for: .wallCling)
+                - memory.repetitionPenalty(for: .wallCling)
+            candidates.append((.wallCling(side: side), wallClingScore))
+        }
+
+        // 7. Menu bar hang play clear of notch & right-side status icons
+        if world.screen.isMenuBarVisible && playable.width >= 260.0
+            && !memory.isOnCooldown(.menuBarHangPlay, at: now),
+           let hangX = pickClearMenuBarHangX(in: world.screen) {
+            let hangScore = 0.21
+                + 0.22 * min(acrobaticsBias, 2.0)
+                + drives.playfulness * 0.20 * playfulnessBias
+                + drives.curiosity * 0.18 * curiosityBias
+                + drives.energy * 0.12
+                - drives.sleepiness * 0.28
+                - drives.focusRespect * 0.22
+                + moodBias(for: .menuBarHangPlay)
+                - memory.repetitionPenalty(for: .menuBarHangPlay)
+            candidates.append((.menuBarHangPlay(x: hangX), hangScore))
+        }
+
+        // 8. In-place stunts: playfulStretch & playfulEmote
+        if !memory.isOnCooldown(.playfulStretch, at: now) {
+            let stretchScore = 0.22
+                + drives.playfulness * 0.22 * playfulnessBias
+                + 0.12 * min(acrobaticsBias, 2.0)
+                + drives.energy * 0.14
+                - drives.sleepiness * 0.22
+                - drives.focusRespect * 0.18
+                + moodBias(for: .playfulStretch)
+                - memory.repetitionPenalty(for: .playfulStretch)
+            candidates.append((.playfulStretch, stretchScore))
+        }
+
+        let emoteScore = 0.26
+            + drives.playfulness * 0.30 * playfulnessBias
             + drives.energy * 0.16
             + drives.curiosity * 0.10 * curiosityBias
             - drives.sleepiness * 0.25
@@ -770,22 +875,31 @@ public final class UtilityCompanionBrain: CompanionBrain {
             - memory.repetitionPenalty(for: .playfulEmote)
         candidates.append((.playfulEmote, emoteScore))
 
-        // 5. Perch on frontmost non-maximized window rooftop
-        if let frontmostWindow = suitablePerchWindows(in: world).first {
-            let recencyPenalty = memory.windowRecencyPenalty(for: frontmostWindow.windowID, at: now)
+        // 9. Perch on best non-recently-visited eligible visible window rooftop
+        let eligibleWindows = suitablePerchWindows(in: world)
+        if let targetWindow = eligibleWindows.max(by: { lhs, rhs in
+            let lhsScore = (lhs.isFrontmost ? 0.04 : 0.0) - memory.windowRecencyPenalty(for: lhs.windowID, at: now)
+            let rhsScore = (rhs.isFrontmost ? 0.04 : 0.0) - memory.windowRecencyPenalty(for: rhs.windowID, at: now)
+            return lhsScore < rhsScore
+        }) {
+            let recencyPenalty = memory.windowRecencyPenalty(for: targetWindow.windowID, at: now)
+            let explorationBonus = recencyPenalty == 0.0 ? 0.06 : 0.0
             let perchScore = 0.28
-                + drives.curiosity * 0.42 * curiosityBias
+                + (targetWindow.isFrontmost ? 0.04 : 0.0)
+                + explorationBonus
+                + drives.curiosity * 0.40 * curiosityBias
                 + drives.playfulness * 0.16 * playfulnessBias
+                + 0.08 * min(acrobaticsBias, 2.0)
                 + drives.energy * 0.12
                 - drives.sleepiness * 0.25
                 - drives.focusRespect * 0.18
                 + moodBias(for: .perchOnWindow)
                 - recencyPenalty
                 - memory.repetitionPenalty(for: .perchOnWindow)
-            candidates.append((.perchOnWindow(frontmostWindow), perchScore))
+            candidates.append((.perchOnWindow(targetWindow), perchScore))
         }
 
-        // 6. Peek from display notch if present & off cooldown
+        // 10. Peek from display notch if present & off cooldown
         if world.screen.notchRect != nil && !memory.isOnCooldown(.peekFromNotch, at: now) {
             let notchScore = 0.26
                 + drives.curiosity * 0.38 * curiosityBias
@@ -796,7 +910,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
             candidates.append((.peekFromNotch, notchScore))
         }
 
-        // 7. Autonomous nap (HARD GUARD: only when user has been idle >= 120s; never while active even at 3 AM)
+        // 11. Autonomous nap (HARD GUARD: only when user has been idle >= 120s; never while active even at 3 AM)
         let isLateNight = world.currentHour >= 1 && world.currentHour < 5
         let sleepThreshold = isLateNight ? 0.55 : 0.70
         if world.idleSeconds >= 120.0 && drives.sleepiness >= sleepThreshold {
@@ -848,22 +962,27 @@ public final class UtilityCompanionBrain: CompanionBrain {
     }
 
     private func suitablePerchWindows(in world: WorldState) -> [WindowInfo] {
-        guard let frontmost = world.windows.first(where: { $0.isFrontmost }) else {
-            return []
-        }
         let pf = world.screen.playableFrame
-        let frame = frontmost.appKitFrame
-        guard frame.width >= 260.0, frame.height >= 140.0 else {
-            return []
+        let eligible = world.windows.filter { window in
+            guard window.isTopEdgeVisible else { return false }
+            let frame = window.appKitFrame
+            guard frame.width >= 260.0, frame.height >= 140.0 else {
+                return false
+            }
+            guard frame.maxY <= pf.maxY - 44.0, frame.maxY >= pf.minY + 60.0 else {
+                return false
+            }
+            if let spanMin = window.visibleTopSpanMinX,
+               let spanMax = window.visibleTopSpanMaxX {
+                return (spanMax - spanMin) >= 100.0
+            } else {
+                let overlapWidth = min(frame.maxX, pf.maxX) - max(frame.minX, pf.minX)
+                return overlapWidth >= 140.0
+            }
         }
-        guard frame.maxY <= pf.maxY - 56.0, frame.maxY >= pf.minY + 80.0 else {
-            return []
-        }
-        let overlapWidth = min(frame.maxX, pf.maxX) - max(frame.minX, pf.minX)
-        guard overlapWidth >= 140.0 else {
-            return []
-        }
-        return [frontmost]
+        let frontmost = eligible.filter { $0.isFrontmost }
+        let others = eligible.filter { !$0.isFrontmost }
+        return frontmost + others
     }
 
     private func refreshThrownTimeout(at now: Date) {
@@ -893,28 +1012,94 @@ public final class UtilityCompanionBrain: CompanionBrain {
 
     private func moodBias(for category: BehaviorCategory) -> Double {
         switch (currentMood, category) {
-        case (.energetic, .sprintTo): return 0.16
+        case (.energetic, .sprintTo): return 0.14
+        case (.energetic, .rubberBounceHop): return 0.14
+        case (.energetic, .wallJumpBounce): return 0.12
         case (.energetic, .strollTo): return 0.06
         case (.energetic, .perchOnWindow): return 0.04
         case (.energetic, .idleSit): return -0.06
 
         case (.curious, .perchOnWindow): return 0.14
         case (.curious, .peekFromNotch): return 0.14
+        case (.curious, .wallCling): return 0.12
+        case (.curious, .menuBarHangPlay): return 0.06
         case (.curious, .strollTo): return 0.05
         case (.curious, .idleSit): return -0.04
 
-        case (.playful, .playfulEmote): return 0.16
+        case (.playful, .playfulEmote): return 0.14
+        case (.playful, .rubberBounceHop): return 0.12
+        case (.playful, .menuBarHangPlay): return 0.10
+        case (.playful, .playfulStretch): return 0.10
         case (.playful, .sprintTo): return 0.08
+        case (.playful, .wallJumpBounce): return 0.08
         case (.playful, .peekFromNotch): return 0.06
         case (.playful, .idleSit): return -0.05
 
+        case (.adventurous, .wallJumpBounce): return 0.15
+        case (.adventurous, .menuBarHangPlay): return 0.15
+        case (.adventurous, .wallCling): return 0.14
+        case (.adventurous, .rubberBounceHop): return 0.12
+        case (.adventurous, .perchOnWindow): return 0.10
+        case (.adventurous, .peekFromNotch): return 0.08
+        case (.adventurous, .playfulStretch): return 0.05
+        case (.adventurous, .idleSit): return -0.08
+
         case (.chill, .strollTo): return 0.12
+        case (.chill, .playfulStretch): return 0.08
         case (.chill, .idleSit): return 0.08
         case (.chill, .playfulEmote): return 0.04
         case (.chill, .sprintTo): return -0.08
+        case (.chill, .wallJumpBounce): return -0.06
 
         default: return 0.0
         }
+    }
+
+    private func pickScreenSide() -> ScreenSide {
+        if let lastWallSide {
+            return lastWallSide == .left ? .right : .left
+        }
+        return (rng.next() & 1) == 0 ? .left : .right
+    }
+
+    private func pickClearMenuBarHangX(in screen: ScreenGeometry) -> CGFloat? {
+        let playable = screen.playableFrame
+        let outerMinX = playable.minX + 56.0
+        let outerMaxX = playable.maxX - 56.0
+        guard outerMaxX >= outerMinX else { return nil }
+
+        let iconCeilingX = min(screen.batteryAnchorX, screen.wifiAnchorX) - 64.0
+        let clampedMaxX = min(outerMaxX, iconCeilingX)
+
+        var spans: [ClosedRange<CGFloat>] = []
+        if let notch = screen.notchRect {
+            let leftLimit = min(clampedMaxX, notch.minX - 56.0)
+            if leftLimit >= outerMinX {
+                spans.append(outerMinX...leftLimit)
+            }
+            let rightStart = max(outerMinX, notch.maxX + 56.0)
+            if clampedMaxX >= rightStart {
+                spans.append(rightStart...clampedMaxX)
+            }
+            if spans.isEmpty {
+                let fallbackLeftLimit = min(outerMaxX, notch.minX - 56.0)
+                if fallbackLeftLimit >= outerMinX {
+                    spans.append(outerMinX...fallbackLeftLimit)
+                }
+            }
+        } else if clampedMaxX >= outerMinX {
+            spans.append(outerMinX...clampedMaxX)
+        }
+
+        guard !spans.isEmpty else { return nil }
+        let chosenSpan: ClosedRange<CGFloat>
+        if spans.count == 1 {
+            chosenSpan = spans[0]
+        } else {
+            let idx = Int(rng.next() % UInt64(spans.count))
+            chosenSpan = spans[idx]
+        }
+        return CGFloat(randomDouble(in: Double(chosenSpan.lowerBound)...Double(chosenSpan.upperBound)))
     }
 
     private func pickWalkTargetX(in playableFrame: CGRect) -> CGFloat {
@@ -954,9 +1139,21 @@ public final class UtilityCompanionBrain: CompanionBrain {
         let raw: Double
         switch intent {
         case .idleSit:
-            raw = randomDouble(in: 2.5...4.5)
+            let impulsiveness = min(max(sanitizedBias(characterWeights.impulsivenessBias), 0.75), 1.6)
+            let scaled = randomDouble(in: 2.2...3.6) / impulsiveness
+            return min(max(scaled, 1.6), 3.6)
         case .playfulEmote:
             raw = randomDouble(in: 2.5...4.5)
+        case .playfulStretch:
+            return randomDouble(in: 2.2...3.6)
+        case .wallJumpBounce:
+            return randomDouble(in: 2.6...3.8)
+        case .wallCling:
+            return randomDouble(in: 3.2...5.2)
+        case .menuBarHangPlay:
+            return randomDouble(in: 3.6...5.8)
+        case .rubberBounceHop:
+            return randomDouble(in: 2.6...4.0)
         case .strollTo:
             raw = randomDouble(in: 3.5...6.5)
         case .sprintTo:
@@ -992,7 +1189,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         static let clipboardCaughtDuration: TimeInterval = 2.0
         static let doubleClickDuration: TimeInterval = 2.0
         static let teaseCursorDuration: TimeInterval = 1.8
-        static let teaseCursorCooldown: TimeInterval = 10.0
+        static let teaseCursorCooldown: TimeInterval = 6.0
 
         static let remoteClipboardDuration: TimeInterval = 2.6
         static let photobombDuration: TimeInterval = 2.2
@@ -1023,7 +1220,11 @@ public final class UtilityCompanionBrain: CompanionBrain {
         static let sleepyNightDuration: TimeInterval = 3.2
         static let sleepyNightCooldown: TimeInterval = 1200.0
 
-        static let notchPeekCooldown: TimeInterval = 25.0
+        static let notchPeekCooldown: TimeInterval = 20.0
+        static let wallJumpBounceCooldown: TimeInterval = 10.0
+        static let wallClingCooldown: TimeInterval = 14.0
+        static let menuBarHangPlayCooldown: TimeInterval = 16.0
+        static let playfulStretchCooldown: TimeInterval = 12.0
         static let thrownSafetyTimeout: TimeInterval = 4.0
         static let softmaxTemperature: Double = 0.22
         static let moodCycleMin: TimeInterval = 30.0

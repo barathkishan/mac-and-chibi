@@ -36,6 +36,12 @@ public final class PetOverlayController {
     // Cached sprites per CharacterPack.id
     private var spriteCache: [String: [CharacterSpriteID: NSImage]] = [:]
 
+    // 60 FPS global cursor linger tracker
+    private var cursorLingerElapsed: TimeInterval = 0
+    private var cursorLingerAnchor: CGPoint?
+    private var hasFiredCursorLingerForVisit: Bool = false
+    private var cursorAwayElapsed: TimeInterval = 0
+
     // MARK: - Init
 
     public init(initialSize: CGFloat = 68) {
@@ -92,6 +98,7 @@ public final class PetOverlayController {
         isStarted = false
         timer?.invalidate()
         timer = nil
+        resetGlobalCursorLinger()
         petCanvasView.cancelHoverTracking()
         petWindow.orderOut(nil)
         effectsWindow.orderOut(nil)
@@ -128,6 +135,7 @@ public final class PetOverlayController {
         isHiddenByUser = hidden
 
         if hidden {
+            resetGlobalCursorLinger()
             petCanvasView.cancelHoverTracking()
             petWindow.setNotchOverlayMode(false)
             petWindow.updateLayout(
@@ -145,7 +153,9 @@ public final class PetOverlayController {
                 rubberArmEnd: nil,
                 particle: .none,
                 bubbleText: nil,
-                isHidden: true
+                isHidden: true,
+                impactBurstNonce: physics.impactBurstNonce,
+                impactBurstPoint: nil
             )
             petWindow.orderOut(nil)
             effectsWindow.orderOut(nil)
@@ -165,6 +175,11 @@ public final class PetOverlayController {
 
         guard !isHiddenByUser else { return }
 
+        petCanvasView.pollAutoReleaseThrowIfNeeded(now: now)
+
+        let mouseLocation = NSEvent.mouseLocation
+        updateGlobalCursorLinger(dt: dt, mouseLocation: mouseLocation)
+
         animationElapsed += dt
         let traversalStyle = latestPack?.traversalStyle ?? .rubberSlingshot
         physics.step(
@@ -173,7 +188,7 @@ public final class PetOverlayController {
             presentation: latestPresentation,
             world: latestWorld,
             traversalStyle: traversalStyle,
-            liveMouseLocation: NSEvent.mouseLocation
+            liveMouseLocation: mouseLocation
         )
 
         renderCurrentFrame(dt: dt)
@@ -214,6 +229,8 @@ public final class PetOverlayController {
         petCanvasView.verticalOffset = effectiveVerticalOffset
         petCanvasView.isTopAnchored = (
             spriteID == .hang_tired
+            || spriteID == .monkey_hang_0
+            || spriteID == .monkey_hang_1
             || spriteID == .notch_head_0
             || spriteID == .notch_head_1
             || spriteID == .notch_head_2
@@ -245,7 +262,9 @@ public final class PetOverlayController {
             intentElapsed: physics.intentElapsed,
             isDragHoveringContent: petCanvasView.isDragHoveringContent,
             visualTopRatio: visualBounds.topRatio,
-            visualBottomRatio: visualBounds.bottomRatio
+            visualBottomRatio: visualBounds.bottomRatio,
+            impactBurstNonce: physics.impactBurstNonce,
+            impactBurstPoint: physics.impactBurstPoint
         )
     }
 
@@ -257,13 +276,15 @@ public final class PetOverlayController {
             return (0.0, 0.78)
         case .nap, .peek_notch:
             return (0.0, 0.59)
-        case .drag_dangle, .jump_up, .wall_bonk, .phone_leap_catch, .search_hang_0, .search_hang_1:
+        case .drag_dangle, .jump_up, .wall_bonk, .wall_cling, .phone_leap_catch, .search_hang_0, .search_hang_1:
             return (0.11, 0.89)
+        case .rubber_stretch:
+            return (0.0, 0.90)
         case .fall_straight:
             return (0.07, 0.93)
         case .air_tumble:
             return (0.21, 0.79)
-        case .hang_tired:
+        case .hang_tired, .monkey_hang_0, .monkey_hang_1:
             return (0.11, 1.0)
         case .notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3:
             return (0.50, 1.0)
@@ -291,6 +312,9 @@ public final class PetOverlayController {
         if latestPresentation.particle == .dustPuff {
             return .none
         }
+        if (physics.isThrown || physics.isFalling) && latestPresentation.particle == .impactBurst {
+            return .none
+        }
         return latestPresentation.particle
     }
 
@@ -310,9 +334,18 @@ public final class PetOverlayController {
         if physics.isStraightFall && physics.isFalling {
             return .fall_straight
         }
+        if physics.isWallClinging {
+            return .wall_cling
+        }
+        if physics.isMenuBarPlayHanging {
+            let index = Int(animationElapsed / 0.36) % 2
+            return index == 0 ? .monkey_hang_0 : .monkey_hang_1
+        }
         switch physics.notchPhase {
-        case .crouch:
+        case .aimAndShoot:
             return .jump_crouch
+        case .tensionPull:
+            return .gomu_grab
         case .slingshotClimb:
             return .jump_up
         case .peekOut:
@@ -322,6 +355,12 @@ public final class PetOverlayController {
             return notchFrames[index]
         case .none:
             break
+        }
+        if physics.isRubberHopCrouching {
+            return .jump_crouch
+        }
+        if physics.isRubberHopAirborne {
+            return .jump_up
         }
         if physics.isCrouchingBeforeJump {
             return .jump_crouch
@@ -334,6 +373,9 @@ public final class PetOverlayController {
         }
         if physics.isFalling && latestIntent != .remoteClipboardCaught {
             return .drag_dangle
+        }
+        if physics.isCursorAttentionBraking && !physics.isMoving && !physics.isFalling {
+            return .idle_stand
         }
         if physics.isFollowingCursor && physics.isMoving {
             let strollFrames: [CharacterSpriteID] = [.stroll_0, .stroll_1, .stroll_2, .stroll_3]
@@ -390,6 +432,8 @@ public final class PetOverlayController {
         switch spriteID {
         case .wall_bonk:
             return .shocked_loud
+        case .wall_cling:
+            return .drag_dangle
         case .air_tumble, .fall_straight:
             return .drag_dangle
         case .drop_ready:
@@ -402,14 +446,14 @@ public final class PetOverlayController {
             return .peek_notch
         case .phone_leap_catch, .phone_victory:
             return .catch_happy
-        case .tease_windup:
+        case .tease_windup, .rubber_stretch:
             return .gomu_grab
         case .idle_stand, .idle_blink, .idle_hat_adjust, .idle_shadow_punch:
             return .idle_sit
         case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3,
              .notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3:
             return .peek_notch
-        case .search_hang_0, .search_hang_1:
+        case .search_hang_0, .search_hang_1, .monkey_hang_0, .monkey_hang_1:
             return .hang_tired
         case .run_0, .run_1, .run_2, .run_3, .run_4, .run_5,
              .walk_a, .walk_b,
@@ -434,6 +478,95 @@ public final class PetOverlayController {
         return image
     }
 
+    private func resetGlobalCursorLinger() {
+        cursorLingerElapsed = 0
+        cursorLingerAnchor = nil
+        hasFiredCursorLingerForVisit = false
+        cursorAwayElapsed = 0
+        physics.isCursorAttentionBraking = false
+        physics.cursorAttentionTargetX = nil
+    }
+
+    private func updateGlobalCursorLinger(dt: TimeInterval, mouseLocation: CGPoint) {
+        let isTeasingCursor: Bool
+        if case .teaseCursor = latestIntent {
+            isTeasingCursor = true
+        } else {
+            isTeasingCursor = false
+        }
+
+        let isValid = !isHiddenByUser
+            && !physics.isHiddenOffscreen
+            && !physics.isDragging
+            && !physics.isThrown
+            && !latestWorld.isDeepWorkTyping
+            && !latestWorld.isFullScreenActive
+            && !latestWorld.isScreenSharingActive
+            && !isTeasingCursor
+
+        guard isValid else {
+            resetGlobalCursorLinger()
+            return
+        }
+
+        let luffyCenter = CGPoint(
+            x: physics.position.x,
+            y: physics.position.y + physics.characterSize * 0.5
+        )
+        let dist = hypot(mouseLocation.x - luffyCenter.x, mouseLocation.y - luffyCenter.y)
+        let engageRadius = max(95, physics.characterSize * 1.45)
+        let sustainRadius = max(155, physics.characterSize * 2.25)
+
+        if dist <= engageRadius || (cursorLingerElapsed > 0 && dist <= sustainRadius) {
+            cursorAwayElapsed = 0
+
+            if let anchor = cursorLingerAnchor {
+                let anchorDelta = hypot(mouseLocation.x - anchor.x, mouseLocation.y - anchor.y)
+                if anchorDelta <= 65 || dist <= engageRadius {
+                    cursorLingerElapsed += dt
+                    if anchorDelta > 65 {
+                        cursorLingerAnchor = mouseLocation
+                    }
+                } else {
+                    cursorLingerElapsed = max(0, cursorLingerElapsed - dt * 1.5)
+                    cursorLingerAnchor = mouseLocation
+                }
+            } else {
+                cursorLingerAnchor = mouseLocation
+                cursorLingerElapsed += dt
+            }
+
+            if hasFiredCursorLingerForVisit {
+                if cursorLingerElapsed >= 6.5 {
+                    cursorLingerElapsed = 0
+                    cursorLingerAnchor = mouseLocation
+                    hasFiredCursorLingerForVisit = false
+                }
+                physics.isCursorAttentionBraking = false
+                physics.cursorAttentionTargetX = nil
+                return
+            }
+
+            if cursorLingerElapsed >= 1.80 {
+                hasFiredCursorLingerForVisit = true
+                physics.isCursorAttentionBraking = false
+                physics.cursorAttentionTargetX = nil
+                onUserEvent?(.userHoverLingered)
+            } else if cursorLingerElapsed >= 0.40 {
+                physics.isCursorAttentionBraking = true
+                physics.cursorAttentionTargetX = mouseLocation.x
+            } else {
+                physics.isCursorAttentionBraking = false
+                physics.cursorAttentionTargetX = nil
+            }
+        } else {
+            cursorAwayElapsed += dt
+            if cursorAwayElapsed >= 0.30 {
+                resetGlobalCursorLinger()
+            }
+        }
+    }
+
     private func showWindows() {
         petWindow.orderFrontRegardless()
         effectsWindow.orderFrontRegardless()
@@ -445,7 +578,11 @@ public final class PetOverlayController {
             self?.onUserEvent?(.userDoubleClicked)
         }
         petCanvasView.onHoverLingered = { [weak self] in
-            self?.onUserEvent?(.userHoverLingered)
+            guard let self, !self.hasFiredCursorLingerForVisit else { return }
+            self.hasFiredCursorLingerForVisit = true
+            self.physics.isCursorAttentionBraking = false
+            self.physics.cursorAttentionTargetX = nil
+            self.onUserEvent?(.userHoverLingered)
         }
         petCanvasView.onDragStarted = { [weak self] in
             guard let self else { return }

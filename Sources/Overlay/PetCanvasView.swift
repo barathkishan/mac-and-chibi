@@ -3,6 +3,201 @@ import QuartzCore
 import UniformTypeIdentifiers
 import MacAndChibiCore
 
+/// Tracks recent drag motion samples over a short ring-buffer window to compute
+/// direct flick velocity and detect abrupt 3-finger trackpad flick releases.
+public struct ThrowVelocityTracker: Sendable {
+    private struct Sample: Sendable {
+        let point: CGPoint
+        let time: CFTimeInterval
+    }
+
+    private var samples: [Sample] = []
+    public private(set) var lastMotionTime: CFTimeInterval = 0
+
+    private static let maxHistorySeconds: TimeInterval = 0.24
+    private static let minMotionDelta: CGFloat = 0.4
+    private static let maxThrowVelocity: CGFloat = 2400.0
+
+    public var lastPoint: CGPoint? {
+        samples.last?.point
+    }
+
+    public init() {}
+
+    public mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        lastMotionTime = 0
+    }
+
+    public mutating func record(point: CGPoint, time: CFTimeInterval) {
+        guard point.x.isFinite, point.y.isFinite, time.isFinite else { return }
+
+        let didMove: Bool
+        if let prev = samples.last {
+            didMove = hypot(point.x - prev.point.x, point.y - prev.point.y) > Self.minMotionDelta
+            if didMove {
+                lastMotionTime = time
+            }
+        } else {
+            didMove = true
+            lastMotionTime = time
+        }
+
+        // Keep at most one trailing stationary sample so jitter never crowds out the flick window.
+        if !didMove, let last = samples.last, last.time > lastMotionTime {
+            samples[samples.count - 1] = Sample(point: point, time: time)
+        } else {
+            samples.append(Sample(point: point, time: time))
+        }
+
+        let referenceTime = lastMotionTime > 0 ? lastMotionTime : time
+        let cutoff = referenceTime - Self.maxHistorySeconds
+        if samples.count > 2 {
+            var firstKeepIndex = 0
+            while firstKeepIndex < samples.count - 2 && samples[firstKeepIndex].time < cutoff {
+                firstKeepIndex += 1
+            }
+            if firstKeepIndex > 0 {
+                samples.removeFirst(firstKeepIndex)
+            }
+        }
+    }
+
+    public func windowedVelocity(endingAt endTime: CFTimeInterval, window: TimeInterval = 0.085) -> CGVector {
+        guard endTime.isFinite, window > 0 else { return .zero }
+
+        let eligible = samples.filter { $0.time <= endTime }
+        guard let last = eligible.last else { return .zero }
+
+        let startBound = endTime - window
+        if let earliest = eligible.first(where: { $0.time >= startBound }) {
+            let dt = last.time - earliest.time
+            if dt >= 0.012 {
+                return safeVelocity(from: earliest.point, to: last.point, dt: dt)
+            }
+        }
+
+        if eligible.count >= 2 {
+            let prev = eligible[eligible.count - 2]
+            let dt = last.time - prev.time
+            if dt >= 0.002 {
+                return safeVelocity(from: prev.point, to: last.point, dt: dt)
+            }
+        }
+
+        return .zero
+    }
+
+    public func peakRecentSpeed(endingAt endTime: CFTimeInterval, lookback: TimeInterval = 0.14) -> (velocity: CGVector, speed: CGFloat) {
+        guard endTime.isFinite, lookback > 0 else { return (.zero, 0) }
+
+        let startBound = endTime - lookback
+        let windowSamples = samples.filter { $0.time >= startBound && $0.time <= endTime }
+        guard windowSamples.count >= 2 else {
+            let fallback = windowedVelocity(endingAt: endTime, window: lookback)
+            let speed = hypot(fallback.dx, fallback.dy)
+            return (fallback, speed)
+        }
+
+        var bestVelocity: CGVector = .zero
+        var bestSpeed: CGFloat = 0
+
+        // Prefer ~35ms-65ms sub-windows (allowing 30ms-75ms to cover 60Hz/120Hz frame spacing).
+        for i in 0 ..< (windowSamples.count - 1) {
+            for j in (i + 1) ..< windowSamples.count {
+                let dt = windowSamples[j].time - windowSamples[i].time
+                if dt >= 0.030 && dt <= 0.075 {
+                    let v = safeVelocity(from: windowSamples[i].point, to: windowSamples[j].point, dt: dt)
+                    let speed = hypot(v.dx, v.dy)
+                    if speed > bestSpeed {
+                        bestSpeed = speed
+                        bestVelocity = v
+                    }
+                }
+            }
+        }
+
+        if bestSpeed == 0 {
+            for i in 0 ..< (windowSamples.count - 1) {
+                for j in (i + 1) ..< windowSamples.count {
+                    let dt = windowSamples[j].time - windowSamples[i].time
+                    if dt >= 0.008 {
+                        let v = safeVelocity(from: windowSamples[i].point, to: windowSamples[j].point, dt: dt)
+                        let speed = hypot(v.dx, v.dy)
+                        if speed > bestSpeed {
+                            bestSpeed = speed
+                            bestVelocity = v
+                        }
+                    }
+                }
+            }
+        }
+
+        if bestSpeed == 0 {
+            let fallback = windowedVelocity(endingAt: endTime, window: lookback)
+            return (fallback, hypot(fallback.dx, fallback.dy))
+        }
+
+        return (bestVelocity, bestSpeed)
+    }
+
+    public func isAbruptFlickRelease() -> Bool {
+        guard lastMotionTime > 0 else { return false }
+        let endVel = windowedVelocity(endingAt: lastMotionTime, window: 0.055)
+        let peak = peakRecentSpeed(endingAt: lastMotionTime, lookback: 0.12)
+        return peak.speed >= 120 && hypot(endVel.dx, endVel.dy) >= 60
+    }
+
+    public func computeReleaseVelocity(releaseTime: CFTimeInterval, pauseTolerance: TimeInterval = 0.22) -> CGVector {
+        guard releaseTime.isFinite,
+              lastMotionTime > 0,
+              (releaseTime - lastMotionTime) <= pauseTolerance else {
+            return .zero
+        }
+
+        let recentVel = windowedVelocity(endingAt: lastMotionTime, window: 0.085)
+        let peak = peakRecentSpeed(endingAt: lastMotionTime, lookback: 0.14)
+
+        var chosen = recentVel
+        let currentSpeed = hypot(chosen.dx, chosen.dy)
+        if peak.speed > currentSpeed {
+            if currentSpeed > 10 {
+                let dot = chosen.dx * peak.velocity.dx + chosen.dy * peak.velocity.dy
+                if dot > 0 {
+                    let scale = peak.speed / currentSpeed
+                    chosen = CGVector(dx: chosen.dx * scale, dy: chosen.dy * scale)
+                }
+            } else {
+                chosen = peak.velocity
+            }
+        }
+
+        let speed = hypot(chosen.dx, chosen.dy)
+        if speed > 160 {
+            chosen = CGVector(dx: chosen.dx * 1.35, dy: chosen.dy * 1.35)
+        }
+
+        return clampVelocity(chosen)
+    }
+
+    private func safeVelocity(from a: CGPoint, to b: CGPoint, dt: TimeInterval) -> CGVector {
+        guard dt > 0 else { return .zero }
+        let vx = (b.x - a.x) / CGFloat(dt)
+        let vy = (b.y - a.y) / CGFloat(dt)
+        guard vx.isFinite, vy.isFinite else { return .zero }
+        return CGVector(dx: vx, dy: vy)
+    }
+
+    private func clampVelocity(_ v: CGVector) -> CGVector {
+        guard v.dx.isFinite, v.dy.isFinite else { return .zero }
+        let limit = Self.maxThrowVelocity
+        return CGVector(
+            dx: min(max(v.dx, -limit), limit),
+            dy: min(max(v.dy, -limit), limit)
+        )
+    }
+}
+
 /// Crisp pixel-art companion canvas handling strict interaction rules (hover,
 /// double-click, drag — ignoring single clicks) and instant Drop-to-Clipboard.
 @MainActor
@@ -89,31 +284,17 @@ public final class PetCanvasView: NSView {
 
     // MARK: - Interaction Tracking
 
-    private struct VelocitySample {
-        let velocity: CGVector
-        let speed: CGFloat
-        let time: CFTimeInterval
-    }
-
     private var trackingArea: NSTrackingArea?
-    private var hoverTimer: Timer?
-    private var hasTriggeredHoverForVisit: Bool = false
     private var mouseDownScreenPoint: CGPoint = .zero
     private var dragOffsetFromBottomCenter: CGPoint = .zero
     private var isDraggingSession: Bool = false
     private var lastDragTarget: CGPoint = .zero
-    private var lastDragEventTime: CFTimeInterval = 0
-    private var lastMotionTime: CFTimeInterval = 0
-    private var emaVelocity: CGVector = .zero
-    private var recentVelocitySamples: [VelocitySample] = []
+    private var velocityTracker = ThrowVelocityTracker()
+    private var maxDragStage: Int = 0
+    private var maxDragPressure: Float = 0
+    private var autoReleasedCurrentDrag: Bool = false
 
-    private static let hoverDwellDuration: TimeInterval = 1.5
     private static let dragThreshold: CGFloat = 4.0
-    private static let peakVelocityWindowSeconds: TimeInterval = 0.14
-    private static let stationaryPauseThreshold: TimeInterval = 0.18
-    private static let flickBoostThreshold: CGFloat = 200.0
-    private static let flickBoostMultiplier: CGFloat = 1.25
-    private static let maxThrowVelocity: CGFloat = 2400.0
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif"
     ]
@@ -146,9 +327,7 @@ public final class PetCanvasView: NSView {
     }
 
     public func cancelHoverTracking() {
-        hoverTimer?.invalidate()
-        hoverTimer = nil
-        hasTriggeredHoverForVisit = false
+        // Global 60 FPS hover dwell tracking is handled by PetOverlayController.
     }
 
     // MARK: - Drawing
@@ -292,13 +471,11 @@ public final class PetCanvasView: NSView {
     public override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
         onHoverPositionChanged?(NSEvent.mouseLocation)
-        scheduleHoverTimerIfNeeded()
     }
 
     public override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         onHoverPositionChanged?(NSEvent.mouseLocation)
-        scheduleHoverTimerIfNeeded()
     }
 
     public override func mouseExited(with event: NSEvent) {
@@ -306,35 +483,30 @@ public final class PetCanvasView: NSView {
         cancelHoverTracking()
     }
 
-    private func scheduleHoverTimerIfNeeded() {
-        guard !isDraggingSession, !hasTriggeredHoverForVisit, hoverTimer == nil else { return }
-        let timer = Timer(
-            timeInterval: Self.hoverDwellDuration,
-            target: self,
-            selector: #selector(handleHoverTimerFired),
-            userInfo: nil,
-            repeats: false
-        )
-        RunLoop.main.add(timer, forMode: .common)
-        hoverTimer = timer
-    }
-
-    @objc private func handleHoverTimerFired() {
-        hoverTimer = nil
-        guard !isDraggingSession else { return }
-        hasTriggeredHoverForVisit = true
-        onHoverLingered?()
-    }
-
     // MARK: - Mouse Click & Drag (NO Single-Click Action)
+
+    private static func isTrackpadGestureDragEnabled() -> Bool {
+        let suites = [
+            "com.apple.AppleMultitouchTrackpad",
+            "com.apple.driver.AppleBluetoothMultitouch.trackpad"
+        ]
+        let keys = ["TrackpadThreeFingerDrag", "Dragging", "DragLock"]
+        for suite in suites {
+            guard let defaults = UserDefaults(suiteName: suite) else { continue }
+            for key in keys where defaults.bool(forKey: key) {
+                return true
+            }
+        }
+        return false
+    }
 
     public override func mouseDown(with event: NSEvent) {
         cancelHoverTracking()
         isDraggingSession = false
-        emaVelocity = .zero
-        recentVelocitySamples.removeAll(keepingCapacity: true)
-        lastMotionTime = 0
-        lastDragEventTime = CACurrentMediaTime()
+        velocityTracker.reset()
+        maxDragStage = event.stage
+        maxDragPressure = event.pressure
+        autoReleasedCurrentDrag = false
         mouseDownScreenPoint = NSEvent.mouseLocation
 
         let bottomCenter = currentWindowBottomCenter()
@@ -343,10 +515,18 @@ public final class PetCanvasView: NSView {
             y: mouseDownScreenPoint.y - bottomCenter.y
         )
         lastDragTarget = bottomCenter
+        velocityTracker.record(point: bottomCenter, time: CACurrentMediaTime())
         // Intentionally do nothing on single mouseDown!
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        if autoReleasedCurrentDrag {
+            return
+        }
+
+        maxDragStage = max(maxDragStage, event.stage)
+        maxDragPressure = max(maxDragPressure, event.pressure)
+
         let current = NSEvent.mouseLocation
         let now = CACurrentMediaTime()
         let distance = hypot(
@@ -365,43 +545,62 @@ public final class PetCanvasView: NSView {
                 x: mouseDownScreenPoint.x - dragOffsetFromBottomCenter.x,
                 y: mouseDownScreenPoint.y - dragOffsetFromBottomCenter.y
             )
-            lastDragTarget = startTarget
-            lastDragEventTime = now
-            lastMotionTime = now
-            emaVelocity = .zero
-            recentVelocitySamples.removeAll(keepingCapacity: true)
+            let startTime: CFTimeInterval
+            if velocityTracker.lastMotionTime > 0 && (now - velocityTracker.lastMotionTime) <= 0.10 {
+                startTime = min(velocityTracker.lastMotionTime, now - 0.004)
+            } else {
+                startTime = now - 0.016
+            }
+            velocityTracker.reset()
+            velocityTracker.record(point: startTarget, time: startTime)
+            velocityTracker.record(point: target, time: now)
+            lastDragTarget = target
             onDragStarted?()
+            onDragMoved?(target)
+            return
         }
 
         if isDraggingSession {
-            let dx = target.x - lastDragTarget.x
-            let dy = target.y - lastDragTarget.y
-            let dt = now - lastDragEventTime
-
-            if hypot(dx, dy) > 0.5 && dt >= 0.002 {
-                let instantVX = dx / CGFloat(dt)
-                let instantVY = dy / CGFloat(dt)
-                emaVelocity = CGVector(
-                    dx: 0.30 * emaVelocity.dx + 0.70 * instantVX,
-                    dy: 0.30 * emaVelocity.dy + 0.70 * instantVY
-                )
-                lastMotionTime = now
-                lastDragTarget = target
-                lastDragEventTime = now
-
-                let emaSpeed = hypot(emaVelocity.dx, emaVelocity.dy)
-                recentVelocitySamples.append(
-                    VelocitySample(velocity: emaVelocity, speed: emaSpeed, time: now)
-                )
-                let cutoff = now - Self.peakVelocityWindowSeconds
-                recentVelocitySamples.removeAll { $0.time < cutoff }
-            }
-
+            velocityTracker.record(point: target, time: now)
+            lastDragTarget = target
             onDragMoved?(target)
         }
     }
 
+    public func pollAutoReleaseThrowIfNeeded(now: CFTimeInterval = CACurrentMediaTime()) {
+        guard isDraggingSession,
+              !autoReleasedCurrentDrag,
+              Self.isTrackpadGestureDragEnabled(),
+              maxDragStage == 0,
+              velocityTracker.lastMotionTime > 0 else {
+            return
+        }
+
+        let silence = now - velocityTracker.lastMotionTime
+        if silence >= 0.070 && velocityTracker.isAbruptFlickRelease() {
+            let vel = velocityTracker.computeReleaseVelocity(
+                releaseTime: velocityTracker.lastMotionTime,
+                pauseTolerance: 0.25
+            )
+            isDraggingSession = false
+            autoReleasedCurrentDrag = true
+            velocityTracker.reset()
+            onDragEnded?(lastDragTarget, vel)
+        } else if silence >= 0.28 && maxDragPressure <= 0.001 {
+            isDraggingSession = false
+            autoReleasedCurrentDrag = true
+            velocityTracker.reset()
+            onDragEnded?(lastDragTarget, .zero)
+        }
+    }
+
     public override func mouseUp(with event: NSEvent) {
+        if autoReleasedCurrentDrag {
+            autoReleasedCurrentDrag = false
+            velocityTracker.reset()
+            return
+        }
+
         if isDraggingSession {
             isDraggingSession = false
             let current = NSEvent.mouseLocation
@@ -410,15 +609,17 @@ public final class PetCanvasView: NSView {
                 x: current.x - dragOffsetFromBottomCenter.x,
                 y: current.y - dragOffsetFromBottomCenter.y
             )
-            let releaseVelocity = computeReleaseVelocity(releaseTime: now)
-            recentVelocitySamples.removeAll(keepingCapacity: true)
-            emaVelocity = .zero
+            let pauseTolerance: TimeInterval = (Self.isTrackpadGestureDragEnabled() && maxDragStage == 0) ? 1.25 : 0.22
+            let releaseVelocity = velocityTracker.computeReleaseVelocity(
+                releaseTime: now,
+                pauseTolerance: pauseTolerance
+            )
+            velocityTracker.reset()
             onDragEnded?(target, releaseVelocity)
             return
         }
 
-        recentVelocitySamples.removeAll(keepingCapacity: true)
-        emaVelocity = .zero
+        velocityTracker.reset()
 
         if event.clickCount == 2 {
             onDoubleClicked?()
@@ -426,48 +627,6 @@ public final class PetCanvasView: NSView {
         }
 
         // Strict guardrail: clickCount == 1 with no drag does NOTHING and never steals focus.
-    }
-
-    private func computeReleaseVelocity(releaseTime: CFTimeInterval) -> CGVector {
-        // Ignore stationary trackpad lift pauses up to 0.18s; only zero if paused > 0.18s.
-        guard lastMotionTime > 0, (releaseTime - lastMotionTime) <= Self.stationaryPauseThreshold else {
-            return .zero
-        }
-
-        let cutoff = releaseTime - Self.peakVelocityWindowSeconds
-        let recent = recentVelocitySamples.filter { $0.time >= cutoff }
-
-        var chosen = emaVelocity
-        let currentSpeed = hypot(chosen.dx, chosen.dy)
-        if let peakSample = recent.max(by: { $0.speed < $1.speed }), peakSample.speed > currentSpeed {
-            if currentSpeed > 10 {
-                let dot = chosen.dx * peakSample.velocity.dx + chosen.dy * peakSample.velocity.dy
-                if dot > 0 {
-                    let scale = peakSample.speed / currentSpeed
-                    chosen = CGVector(dx: chosen.dx * scale, dy: chosen.dy * scale)
-                }
-            } else {
-                chosen = peakSample.velocity
-            }
-        }
-
-        let speed = hypot(chosen.dx, chosen.dy)
-        if speed > Self.flickBoostThreshold {
-            chosen = CGVector(
-                dx: chosen.dx * Self.flickBoostMultiplier,
-                dy: chosen.dy * Self.flickBoostMultiplier
-            )
-        }
-
-        return clampVelocity(chosen)
-    }
-
-    private func clampVelocity(_ v: CGVector) -> CGVector {
-        let limit = Self.maxThrowVelocity
-        return CGVector(
-            dx: min(max(v.dx, -limit), limit),
-            dy: min(max(v.dy, -limit), limit)
-        )
     }
 
     private func currentWindowBottomCenter() -> CGPoint {
