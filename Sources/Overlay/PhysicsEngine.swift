@@ -207,10 +207,10 @@ public final class PhysicsEngine {
     private static let minSize: CGFloat = 48
     private static let maxSize: CGFloat = 128
     private static let defaultSize: CGFloat = 68
-    private static let strollSpeed: CGFloat = 105
-    private static let followCursorSpeed: CGFloat = 135
-    private static let walkSpeed: CGFloat = 155
-    private static let sprintSpeed: CGFloat = 285
+    private static let strollSpeed: CGFloat = 78
+    private static let followCursorSpeed: CGFloat = 95
+    private static let walkSpeed: CGFloat = 118
+    private static let sprintSpeed: CGFloat = 215
     private static let slingshotSpeed: CGFloat = 1050
     private static let gravity: CGFloat = 1750
     private static let throwGravity: CGFloat = 1850
@@ -236,10 +236,10 @@ public final class PhysicsEngine {
 
     /// World-space shoulder anchor used as the origin of the Gomu Gomu rubber arm.
     public func shoulderPoint() -> CGPoint {
-        let offsetX = facingRight ? characterSize * 0.16 : -characterSize * 0.16
+        let offsetX = facingRight ? characterSize * 0.22 : -characterSize * 0.22
         return CGPoint(
             x: position.x + offsetX,
-            y: position.y + characterSize * 0.46
+            y: position.y + characterSize * 0.44
         )
     }
 
@@ -538,7 +538,6 @@ public final class PhysicsEngine {
             isStraightFall = false
             notchPhase = .none
             stepMenuBarHang(dt: dt, anchor: anchor, world: world, traversalStyle: traversalStyle)
-            resetProceduralTransforms(dt: dt, applyBreathing: true)
             return
 
         case .perchOnWindow(let targetWindow):
@@ -1162,14 +1161,14 @@ public final class PhysicsEngine {
             parkourPhase = .aimCrouch
             parkourPhaseElapsed = 0
             parkourSlingStart = position
-            let span = horizontalSpan(for: position, in: world)
-            let halfW = characterSize * 0.5
-            let wallX = (side == .left) ? (span.minX + halfW) : (span.maxX - halfW)
+            let wallX = wallFlushX(for: side, at: position, in: world)
             let wallScreen = activeScreen(for: CGPoint(x: wallX, y: position.y), in: world)
             let wallPlayable = wallScreen.playableFrame
             let wallY = max(wallPlayable.minY, min(wallPlayable.maxY - characterSize, wallPlayable.minY + wallPlayable.height * 0.48))
-            parkourWallTarget = CGPoint(x: clampX(wallX, for: position, in: world), y: wallY)
+            parkourWallTarget = CGPoint(x: wallX, y: wallY)
             facingRight = (side == .right)
+            isCrouchingBeforeJump = true
+            isJumpingArc = false
             triggerRubberSquash(targetX: 1.12, targetY: 0.88)
 
         case .wallCling(let side):
@@ -1182,14 +1181,14 @@ public final class PhysicsEngine {
             parkourPhase = .aimCrouch
             parkourPhaseElapsed = 0
             parkourSlingStart = position
-            let span = horizontalSpan(for: position, in: world)
-            let halfW = characterSize * 0.5
-            let wallX = (side == .left) ? (span.minX + halfW) : (span.maxX - halfW)
+            let wallX = wallFlushX(for: side, at: position, in: world)
             let wallScreen = activeScreen(for: CGPoint(x: wallX, y: position.y), in: world)
             let wallPlayable = wallScreen.playableFrame
             let wallY = max(wallPlayable.minY, min(wallPlayable.maxY - characterSize, wallPlayable.minY + wallPlayable.height * 0.56))
-            parkourWallTarget = CGPoint(x: clampX(wallX, for: position, in: world), y: wallY)
+            parkourWallTarget = CGPoint(x: wallX, y: wallY)
             facingRight = (side == .right)
+            isCrouchingBeforeJump = true
+            isJumpingArc = false
             triggerRubberSquash(targetX: 1.12, targetY: 0.88)
 
         case .wallClimb(let side):
@@ -1199,19 +1198,18 @@ public final class PhysicsEngine {
             isHiddenOffscreen = false
             opacity = 1.0
             velocity = .zero
-            let span = horizontalSpan(for: position, in: world)
-            let halfW = characterSize * 0.5
-            let wallX = clampX(side == .left ? (span.minX + halfW) : (span.maxX - halfW), for: position, in: world)
+            let wallX = wallFlushX(for: side, at: position, in: world)
             let wallScreen = activeScreen(for: CGPoint(x: wallX, y: position.y), in: world)
             let wallPlayable = wallScreen.playableFrame
             let startY = min(max(position.y, wallPlayable.minY), wallPlayable.minY + wallPlayable.height * 0.32)
-            let targetY = max(startY + 120, min(wallPlayable.maxY - characterSize * 1.15, wallPlayable.minY + wallPlayable.height * 0.78))
+            let targetY = max(startY + 140, min(wallPlayable.maxY - characterSize * 1.15, wallPlayable.minY + wallPlayable.height * 0.72))
             wallClimbStartX = position.x
             wallClimbStartY = position.y
             wallClimbTargetY = targetY
             wallClimbElapsed = 0
-            wallClimbApproachDuration = 0.28
-            if abs(position.x - wallX) <= characterSize * 0.55 && position.y <= wallPlayable.minY + wallPlayable.height * 0.35 {
+            let approachDistance = abs(wallX - position.x)
+            wallClimbApproachDuration = min(1.15, max(0.24, Double(approachDistance) / 240.0))
+            if approachDistance <= characterSize * 0.90 && position.y <= wallPlayable.minY + wallPlayable.height * 0.35 {
                 position.x = wallX
                 wallClimbPhase = .climbing
                 isWallClimbing = true
@@ -1220,8 +1218,7 @@ public final class PhysicsEngine {
                 facingRight = (side == .right)
             } else {
                 wallClimbPhase = .approachWall
-                facingRight = (side == .right)
-                triggerRubberSquash(targetX: 1.12, targetY: 0.88)
+                facingRight = wallX >= position.x
             }
 
         case .menuBarHangPlay(let x):
@@ -1240,6 +1237,8 @@ public final class PhysicsEngine {
             menuBarPlayElapsed = 0
             menuBarPlayStart = position
             facingRight = clampedX >= position.x
+            isCrouchingBeforeJump = true
+            isJumpingArc = false
             triggerRubberSquash(targetX: 1.12, targetY: 0.88)
 
         case .rubberBounceHop:
@@ -1774,14 +1773,15 @@ public final class PhysicsEngine {
                 rotationRadians = (facingRight ? -0.08 : 0.08) * (1.0 - rawT)
                 verticalBounceOffset = 0
 
-                if traversalStyle == .rubberSlingshot && rawT < 0.90 {
+                let shoulder = shoulderPoint()
+                let nearNotch = hypot(notchAnchor.x - shoulder.x, notchAnchor.y - shoulder.y) < characterSize * 0.65
+                if traversalStyle == .rubberSlingshot && rawT < 0.78 && !nearNotch {
                     isSlingshotting = true
-                    let shoulder = shoulderPoint()
                     rubberArmStart = shoulder
-                    if rawT < 0.72 {
+                    if rawT < 0.60 {
                         rubberArmEnd = notchAnchor
                     } else {
-                        let retract = (rawT - 0.72) / 0.18
+                        let retract = (rawT - 0.60) / 0.18
                         rubberArmEnd = CGPoint(
                             x: notchAnchor.x + (shoulder.x - notchAnchor.x) * retract,
                             y: notchAnchor.y + (shoulder.y - notchAnchor.y) * retract
@@ -1843,6 +1843,12 @@ public final class PhysicsEngine {
         let target = menuBarAnchorTarget(anchor: anchor, screen: screen)
         let arrived = moveSmoothly(toward: target, speed: Self.slingshotSpeed, dt: dt)
         updateSlingshotArm(dt: dt, arrived: arrived, traversalStyle: traversalStyle)
+        if arrived {
+            rotationRadians = sin(CGFloat(intentElapsed) * 2.2) * 0.04
+            stepScaleSpring(dt: dt, targetX: 1.0, targetY: 1.0)
+        } else {
+            resetProceduralTransforms(dt: dt, applyBreathing: false)
+        }
     }
 
     private func stepWindowPerch(
@@ -2421,6 +2427,8 @@ public final class PhysicsEngine {
 
         switch parkourPhase {
         case .aimCrouch:
+            isCrouchingBeforeJump = true
+            isJumpingArc = false
             facingRight = (side == .right)
             velocity = .zero
             isMoving = false
@@ -2444,10 +2452,14 @@ public final class PhysicsEngine {
                 parkourPhase = .slingToWall
                 parkourPhaseElapsed = 0
                 parkourSlingStart = position
+                isCrouchingBeforeJump = false
+                isJumpingArc = true
                 triggerRubberSquash(targetX: 0.90, targetY: 1.12)
             }
 
         case .slingToWall:
+            isCrouchingBeforeJump = false
+            isJumpingArc = true
             let duration: TimeInterval = 0.30
             let t = min(1.0, CGFloat(parkourPhaseElapsed / duration))
             let easeT = rubberEase(t)
@@ -2470,9 +2482,11 @@ public final class PhysicsEngine {
             rotationRadians = (side == .right ? -0.10 : 0.10) * (1.0 - t * 0.4)
             verticalBounceOffset = 0
 
-            if traversalStyle == .rubberSlingshot && t < 0.92 {
+            let shoulder = shoulderPoint()
+            let nearWall = hypot(wallContact.x - shoulder.x, wallContact.y - shoulder.y) < characterSize * 0.65
+            if traversalStyle == .rubberSlingshot && t < 0.78 && !nearWall {
                 isSlingshotting = true
-                rubberArmStart = shoulderPoint()
+                rubberArmStart = shoulder
                 rubberArmEnd = wallContact
             } else {
                 isSlingshotting = false
@@ -2483,6 +2497,8 @@ public final class PhysicsEngine {
             if t >= 1.0 {
                 position = parkourWallTarget
                 isSlingshotting = false
+                isCrouchingBeforeJump = false
+                isJumpingArc = false
                 rubberArmStart = nil
                 rubberArmEnd = nil
                 isMoving = false
@@ -2498,6 +2514,8 @@ public final class PhysicsEngine {
             }
 
         case .clinging, .launched:
+            isCrouchingBeforeJump = false
+            isJumpingArc = false
             keepGroundedOrOnPerch(dt: dt, world: world)
             resetProceduralTransforms(dt: dt, applyBreathing: !isFalling && !isLandingSquash)
         }
@@ -2517,6 +2535,9 @@ public final class PhysicsEngine {
         opacity = 1.0
         isFalling = false
 
+        let wallX = wallFlushX(for: side, at: position, in: world)
+        parkourWallTarget.x = wallX
+
         let wallContact = CGPoint(
             x: wallEdgeX,
             y: max(playable.minY, min(playable.maxY - characterSize, playable.minY + playable.height * 0.56))
@@ -2527,6 +2548,8 @@ public final class PhysicsEngine {
         case .aimCrouch:
             isWallClinging = false
             wallClingSide = nil
+            isCrouchingBeforeJump = true
+            isJumpingArc = false
             facingRight = (side == .right)
             velocity = .zero
             isMoving = false
@@ -2550,12 +2573,16 @@ public final class PhysicsEngine {
                 parkourPhase = .slingToWall
                 parkourPhaseElapsed = 0
                 parkourSlingStart = position
+                isCrouchingBeforeJump = false
+                isJumpingArc = true
                 triggerRubberSquash(targetX: 0.90, targetY: 1.12)
             }
 
         case .slingToWall:
             isWallClinging = false
             wallClingSide = nil
+            isCrouchingBeforeJump = false
+            isJumpingArc = true
             let duration: TimeInterval = 0.32
             let t = min(1.0, CGFloat(parkourPhaseElapsed / duration))
             let easeT = rubberEase(t)
@@ -2578,9 +2605,11 @@ public final class PhysicsEngine {
             rotationRadians = (side == .right ? -0.08 : 0.08) * (1.0 - t)
             verticalBounceOffset = 0
 
-            if traversalStyle == .rubberSlingshot && t < 0.92 {
+            let shoulder = shoulderPoint()
+            let nearWall = hypot(wallContact.x - shoulder.x, wallContact.y - shoulder.y) < characterSize * 0.65
+            if traversalStyle == .rubberSlingshot && t < 0.78 && !nearWall {
                 isSlingshotting = true
-                rubberArmStart = shoulderPoint()
+                rubberArmStart = shoulder
                 rubberArmEnd = wallContact
             } else {
                 isSlingshotting = false
@@ -2593,6 +2622,8 @@ public final class PhysicsEngine {
                 position = parkourWallTarget
                 velocity = .zero
                 isMoving = false
+                isCrouchingBeforeJump = false
+                isJumpingArc = false
                 isSlingshotting = false
                 rubberArmStart = nil
                 rubberArmEnd = nil
@@ -2611,6 +2642,8 @@ public final class PhysicsEngine {
             position = parkourWallTarget
             velocity = .zero
             isMoving = false
+            isCrouchingBeforeJump = false
+            isJumpingArc = false
             isWallClinging = true
             wallClingSide = side
             facingRight = (side == .right)
@@ -2622,7 +2655,8 @@ public final class PhysicsEngine {
             stepScaleSpring(dt: dt, targetX: 1.0, targetY: 1.0)
 
         case .launched:
-            break
+            isCrouchingBeforeJump = false
+            isJumpingArc = false
         }
     }
 
@@ -2650,10 +2684,8 @@ public final class PhysicsEngine {
         opacity = 1.0
         isFalling = false
 
-        let halfW = characterSize * 0.5
-        let wallX = clampX(side == .left ? (span.minX + halfW) : (span.maxX - halfW), for: position, in: world)
+        let wallX = wallFlushX(for: side, at: position, in: world)
         let startClimbY = min(max(wallClimbStartY, playable.minY), playable.minY + playable.height * 0.32)
-        let wallContact = CGPoint(x: wallEdgeX, y: startClimbY)
 
         wallClimbElapsed += dt
 
@@ -2663,37 +2695,44 @@ public final class PhysicsEngine {
             wallClimbSide = nil
             isWallClinging = false
             wallClingSide = nil
-            facingRight = (side == .right)
+            isSlingshotting = false
+            rubberArmStart = nil
+            rubberArmEnd = nil
 
-            let crouchDuration: TimeInterval = 0.14
-            if wallClimbElapsed < crouchDuration {
-                velocity = .zero
-                isMoving = false
-                rotationRadians = 0
-                verticalBounceOffset = 0
-                stepScaleSpring(dt: dt, targetX: 1.12, targetY: 0.88)
+            let t = min(1.0, CGFloat(wallClimbElapsed / max(wallClimbApproachDuration, 0.01)))
+            let prevPos = position
 
-                if traversalStyle == .rubberSlingshot {
-                    isSlingshotting = true
-                    let shoulder = shoulderPoint()
-                    rubberArmStart = shoulder
-                    let progress = CGFloat(min(max(wallClimbElapsed / crouchDuration, 0), 1))
-                    rubberArmEnd = dynamicRubberArmEnd(from: shoulder, toward: wallContact, progress: progress)
-                } else {
-                    isSlingshotting = false
-                    rubberArmStart = nil
-                    rubberArmEnd = nil
+            if t < 0.80 && abs(wallX - wallClimbStartX) > characterSize * 0.6 {
+                // Walk briskly along the floor toward the side wall before hopping onto it
+                let walkT = t / 0.80
+                let targetFloorX = wallX + (side == .left ? characterSize * 0.35 : -characterSize * 0.35)
+                let newX = wallClimbStartX + (targetFloorX - wallClimbStartX) * walkT
+                let stepX = abs(newX - prevPos.x)
+                position = CGPoint(x: newX, y: playable.minY)
+                if dt > 0 {
+                    velocity = CGVector(dx: (newX - prevPos.x) / CGFloat(dt), dy: 0)
                 }
+                facingRight = (newX >= prevPos.x)
+                isMoving = true
+                isCrouchingBeforeJump = false
+                isJumpingArc = false
+                strideDistance += stepX
+                verticalBounceOffset = abs(sin(strideDistance * 0.08)) * 3.0
+                rotationRadians = facingRight ? -0.04 : 0.04
+                stepScaleSpring(dt: dt, targetX: 1.0, targetY: 1.0)
             } else {
-                let slingElapsed = wallClimbElapsed - crouchDuration
-                let t = min(1.0, CGFloat(slingElapsed / max(wallClimbApproachDuration, 0.01)))
-                let easeT = rubberEase(t)
-                let arcY = sin(t * .pi) * 24.0
-                let prevPos = position
-                let maxArcY = max(playable.minY, playable.maxY - characterSize * 0.45)
+                // Short, crisp hop onto the wall edge with zero rubber-arm clutter
+                let hopStartX = (abs(wallX - wallClimbStartX) > characterSize * 0.6)
+                    ? (wallX + (side == .left ? characterSize * 0.35 : -characterSize * 0.35))
+                    : wallClimbStartX
+                let hopBaseY = min(wallClimbStartY, playable.minY)
+                let hopT = (abs(wallX - wallClimbStartX) > characterSize * 0.6)
+                    ? max(0.0, min(1.0, (t - 0.80) / 0.20))
+                    : t
+                let arcY = sin(hopT * .pi) * 18.0
                 position = CGPoint(
-                    x: wallClimbStartX + (wallX - wallClimbStartX) * easeT,
-                    y: min(maxArcY, wallClimbStartY + (startClimbY - wallClimbStartY) * easeT + arcY)
+                    x: hopStartX + (wallX - hopStartX) * hopT,
+                    y: min(playable.maxY - characterSize * 0.45, hopBaseY + (startClimbY - hopBaseY) * hopT + arcY)
                 )
                 if dt > 0 {
                     velocity = CGVector(
@@ -2701,36 +2740,28 @@ public final class PhysicsEngine {
                         dy: (position.y - prevPos.y) / CGFloat(dt)
                     )
                 }
+                facingRight = (side == .right)
                 isMoving = true
-                stepScaleSpring(dt: dt, targetX: 0.90, targetY: 1.12)
-                rotationRadians = (side == .right ? -0.08 : 0.08) * (1.0 - t)
+                isCrouchingBeforeJump = false
+                isJumpingArc = true
                 verticalBounceOffset = 0
+                rotationRadians = 0
+                stepScaleSpring(dt: dt, targetX: 0.92, targetY: 1.09)
+            }
 
-                if traversalStyle == .rubberSlingshot && t < 0.92 {
-                    isSlingshotting = true
-                    rubberArmStart = shoulderPoint()
-                    rubberArmEnd = wallContact
-                } else {
-                    isSlingshotting = false
-                    rubberArmStart = nil
-                    rubberArmEnd = nil
-                }
-
-                if t >= 1.0 {
-                    position = CGPoint(x: wallX, y: startClimbY)
-                    velocity = .zero
-                    isMoving = false
-                    isSlingshotting = false
-                    rubberArmStart = nil
-                    rubberArmEnd = nil
-                    wallClimbPhase = .climbing
-                    wallClimbElapsed = 0
-                    climbDistance = 0
-                    isWallClimbing = true
-                    wallClimbSide = side
-                    facingRight = (side == .right)
-                    triggerRubberSquash(targetX: 0.90, targetY: 1.12)
-                }
+            if t >= 1.0 {
+                position = CGPoint(x: wallX, y: startClimbY)
+                velocity = .zero
+                isMoving = false
+                isCrouchingBeforeJump = false
+                isJumpingArc = false
+                wallClimbPhase = .climbing
+                wallClimbElapsed = 0
+                climbDistance = 0
+                isWallClimbing = true
+                wallClimbSide = side
+                facingRight = (side == .right)
+                triggerRubberSquash(targetX: 0.92, targetY: 1.09)
             }
 
         case .climbing:
@@ -2739,23 +2770,27 @@ public final class PhysicsEngine {
             facingRight = (side == .right)
             isWallClinging = false
             wallClingSide = nil
+            isCrouchingBeforeJump = false
+            isJumpingArc = false
             isSlingshotting = false
             rubberArmStart = nil
             rubberArmEnd = nil
             isMoving = true
             verticalBounceOffset = 0
 
-            let surge = 0.72 + 0.48 * abs(sin(climbDistance * 0.13))
-            let stepY = min(max(0, wallClimbTargetY - position.y), 120.0 * surge * CGFloat(dt))
-            position.x = wallX
+            let pullWave = sin(climbDistance * 0.16)
+            let surge = 0.70 + 0.50 * abs(pullWave)
+            let stepY = min(max(0, wallClimbTargetY - position.y), 115.0 * surge * CGFloat(dt))
+            let pullShift: CGFloat = (side == .right ? -1 : 1) * abs(pullWave) * 1.2
+            position.x = wallX + pullShift
             position.y += stepY
             climbDistance += stepY
-            velocity = CGVector(dx: 0, dy: dt > 0 ? stepY / CGFloat(dt) : 120)
-            rotationRadians = (side == .right ? -0.045 : 0.045) * sin(climbDistance * 0.13)
-            stepScaleSpring(dt: dt, targetX: 0.95, targetY: 1.06)
+            velocity = CGVector(dx: 0, dy: dt > 0 ? stepY / CGFloat(dt) : 115)
+            rotationRadians = (side == .right ? -0.055 : 0.055) * pullWave
+            stepScaleSpring(dt: dt, targetX: 0.94 + 0.04 * abs(pullWave), targetY: 1.06 - 0.03 * abs(pullWave))
 
             if position.y >= wallClimbTargetY - 2.0 {
-                position.y = wallClimbTargetY
+                position = CGPoint(x: wallX, y: wallClimbTargetY)
                 velocity = .zero
                 isMoving = false
                 isWallClimbing = false
@@ -2773,6 +2808,8 @@ public final class PhysicsEngine {
             isWallClimbing = false
             isWallClinging = true
             wallClingSide = side
+            isCrouchingBeforeJump = false
+            isJumpingArc = false
             facingRight = (side == .right)
             isSlingshotting = false
             rubberArmStart = nil
@@ -2804,6 +2841,8 @@ public final class PhysicsEngine {
         switch menuBarPlayPhase {
         case .aimCrouch:
             isMenuBarPlayHanging = false
+            isCrouchingBeforeJump = true
+            isJumpingArc = false
             facingRight = clampedX >= position.x
             velocity = .zero
             isMoving = false
@@ -2827,11 +2866,15 @@ public final class PhysicsEngine {
                 menuBarPlayPhase = .slingUp
                 menuBarPlayElapsed = 0
                 menuBarPlayStart = position
+                isCrouchingBeforeJump = false
+                isJumpingArc = true
                 triggerRubberSquash(targetX: 0.90, targetY: 1.12)
             }
 
         case .slingUp:
             isMenuBarPlayHanging = false
+            isCrouchingBeforeJump = false
+            isJumpingArc = true
             let duration: TimeInterval = 0.34
             let t = min(1.0, CGFloat(menuBarPlayElapsed / duration))
             let easeT = rubberEase(t)
@@ -2855,9 +2898,11 @@ public final class PhysicsEngine {
             rotationRadians = (facingRight ? -0.06 : 0.06) * (1.0 - t)
             verticalBounceOffset = 0
 
-            if traversalStyle == .rubberSlingshot {
+            let shoulder = shoulderPoint()
+            let nearTop = hypot(topAnchor.x - shoulder.x, topAnchor.y - shoulder.y) < characterSize * 0.65
+            if traversalStyle == .rubberSlingshot && t < 0.78 && !nearTop {
                 isSlingshotting = true
-                rubberArmStart = shoulderPoint()
+                rubberArmStart = shoulder
                 rubberArmEnd = topAnchor
             } else {
                 isSlingshotting = false
@@ -2869,6 +2914,11 @@ public final class PhysicsEngine {
                 position = menuBarPlayTarget
                 velocity = .zero
                 isMoving = false
+                isCrouchingBeforeJump = false
+                isJumpingArc = false
+                isSlingshotting = false
+                rubberArmStart = nil
+                rubberArmEnd = nil
                 menuBarPlayPhase = .hanging
                 menuBarPlayElapsed = 0
                 isMenuBarPlayHanging = true
@@ -2879,19 +2929,15 @@ public final class PhysicsEngine {
             position = menuBarPlayTarget
             velocity = .zero
             isMoving = false
+            isCrouchingBeforeJump = false
+            isJumpingArc = false
             isMenuBarPlayHanging = true
+            isSlingshotting = false
+            rubberArmStart = nil
+            rubberArmEnd = nil
             verticalBounceOffset = 0
-            if traversalStyle == .rubberSlingshot {
-                isSlingshotting = true
-                rubberArmStart = shoulderPoint()
-                rubberArmEnd = topAnchor
-            } else {
-                isSlingshotting = false
-                rubberArmStart = nil
-                rubberArmEnd = nil
-            }
             let swingT = CGFloat(menuBarPlayElapsed)
-            rotationRadians = sin(swingT * 4.2) * 0.18 * exp(-swingT * 0.25) + sin(swingT * 2.1) * 0.06
+            rotationRadians = sin(swingT * 3.4) * 0.11 * exp(-swingT * 0.35) + sin(swingT * 1.8) * 0.04
             stepScaleSpring(dt: dt, targetX: 1.0, targetY: 1.0)
         }
     }
@@ -3392,7 +3438,7 @@ public final class PhysicsEngine {
             return
         }
 
-        if dist > 380 {
+        if dist > 220 {
             isFollowingCursor = false
             return
         }
@@ -3402,7 +3448,7 @@ public final class PhysicsEngine {
         let moveDX = targetX - position.x
 
         if !isFollowingCursor {
-            if dist > 75 && dist <= 380 && abs(moveDX) > 6 {
+            if dist > 75 && dist <= 220 && abs(moveDX) > 6 {
                 isFollowingCursor = true
             }
         }
@@ -3683,9 +3729,14 @@ public final class PhysicsEngine {
             slingshotArmRemaining = max(0, slingshotArmRemaining - dt)
         }
 
-        if (!arrived || slingshotArmRemaining > 0), let anchor = slingshotAnchor {
+        let shoulder = shoulderPoint()
+        let nearAnchor = slingshotAnchor.map {
+            hypot($0.x - shoulder.x, $0.y - shoulder.y) < characterSize * 0.65
+        } ?? true
+
+        if (!arrived || slingshotArmRemaining > 0), !nearAnchor, let anchor = slingshotAnchor {
             isSlingshotting = true
-            rubberArmStart = shoulderPoint()
+            rubberArmStart = shoulder
             rubberArmEnd = anchor
         } else {
             isSlingshotting = false
@@ -3782,8 +3833,8 @@ public final class PhysicsEngine {
         let winScreen = activeScreen(for: CGPoint(x: wf.midX, y: wf.midY), in: world)
         let playable = winScreen.playableFrame
         let rawX: CGFloat = (side == .left)
-            ? (wf.minX - characterSize * 0.26)
-            : (wf.maxX + characterSize * 0.26)
+            ? (wf.minX - characterSize * 0.24)
+            : (wf.maxX + characterSize * 0.24)
         let targetX = clampX(rawX, for: CGPoint(x: wf.midX, y: wf.midY), in: world)
         let rawY = wf.minY + wf.height * 0.62 - characterSize * 0.5
         let maxY = max(playable.minY, playable.maxY - characterSize)
@@ -4032,19 +4083,31 @@ public final class PhysicsEngine {
         if isHiddenOffscreen
             || opacity <= 0.01
             || isNotchPeekActive
+            || notchPhase != .none
             || isMenuBarPlayHanging
             || isWallClinging
             || isWallClimbing
-            || isWindowEdgePeeking {
+            || isWindowEdgePeeking
+            || isSlingshotting
+            || isCrouchingBeforeJump
+            || isJumpingArc
+            || isDragging {
             shadowSurfaceY = nil
             return
         }
 
         switch intent {
-        case .warnLowBattery,
+        case .menuBarHangPlay,
+             .warnLowBattery,
              .warnCriticalBattery,
              .networkLost,
+             .peekFromNotch,
+             .peekBackIn,
              .perchOnSearchBar,
+             .wallClimb,
+             .wallCling,
+             .wallJumpBounce,
+             .peekFromWindowEdge,
              .stealthHide,
              .fleeOffscreen:
             shadowSurfaceY = nil
@@ -4067,6 +4130,12 @@ public final class PhysicsEngine {
             }
         }
         shadowSurfaceY = bestY
+    }
+
+    private func wallFlushX(for side: ScreenSide, at point: CGPoint, in world: WorldState) -> CGFloat {
+        let span = horizontalSpan(for: point, in: world)
+        let inset = characterSize * 0.24
+        return side == .left ? (span.minX + inset) : (span.maxX - inset)
     }
 
     private func clampX(_ x: CGFloat, for point: CGPoint, in world: WorldState) -> CGFloat {

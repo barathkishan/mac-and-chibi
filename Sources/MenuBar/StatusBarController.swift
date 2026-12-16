@@ -149,7 +149,12 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func configureStatusButton(iconURL: URL?) {
         guard let button = statusItem.button else { return }
-        button.toolTip = "Mac & Chibi"
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !version.isEmpty {
+            button.toolTip = "Mac & Chibi v\(version)"
+        } else {
+            button.toolTip = "Mac & Chibi"
+        }
 
         if let iconURL, let sourceImage = NSImage(contentsOf: iconURL) {
             let resized = Self.resizeMenuBarIcon(sourceImage, targetSize: NSSize(width: 18, height: 18))

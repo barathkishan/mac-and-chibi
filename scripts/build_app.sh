@@ -9,13 +9,22 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+ICON_PATH="$ROOT_DIR/Resources/AppIcon.icns"
+
+SWIFT_BUILD_FLAGS="${SWIFT_BUILD_FLAGS:---disable-sandbox}"
+read -r -a BUILD_FLAGS_ARRAY <<< "$SWIFT_BUILD_FLAGS"
 
 cd "$ROOT_DIR"
 
-echo "Building $EXECUTABLE_NAME (release)..."
-swift build -c release --disable-sandbox
+if [[ ! -f "$ICON_PATH" ]]; then
+    echo "Error: Resources/AppIcon.icns not found at $ICON_PATH" >&2
+    exit 1
+fi
 
-BIN_PATH="$(swift build -c release --disable-sandbox --show-bin-path)/$EXECUTABLE_NAME"
+echo "Building $EXECUTABLE_NAME (release)..."
+swift build -c release "${BUILD_FLAGS_ARRAY[@]}"
+
+BIN_PATH="$(swift build -c release "${BUILD_FLAGS_ARRAY[@]}" --show-bin-path)/$EXECUTABLE_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: Built executable not found at $BIN_PATH" >&2
     exit 1
@@ -29,6 +38,8 @@ cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE_NAME"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
+plutil -lint "$CONTENTS_DIR/Info.plist" >/dev/null
+COPYFILE_DISABLE=1 cp "$ICON_PATH" "$RESOURCES_DIR/AppIcon.icns"
 COPYFILE_DISABLE=1 cp -R "$ROOT_DIR/Resources/Characters" "$RESOURCES_DIR/Characters"
 
 echo "Stripping Finder/resource xattrs and ad-hoc signing $APP_BUNDLE..."

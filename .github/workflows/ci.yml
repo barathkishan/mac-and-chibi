@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build, Verify & Package (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift toolchain
+        run: swift --version
+
+      - name: Run tests, plist/icon validation & guardrails
+        run: make verify SWIFT_FLAGS=""
+
+      - name: Build and verify standalone .app bundle
+        run: SWIFT_BUILD_FLAGS="" ./scripts/build_app.sh
+
+      - name: Verify bundled AppIcon & code signature
+        run: |
+          test -s "dist/Mac & Chibi.app/Contents/Resources/AppIcon.icns"
+          codesign --verify --deep --strict "dist/Mac & Chibi.app"

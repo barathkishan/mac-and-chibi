@@ -48,11 +48,24 @@ struct CropBox {
     var height: Int { maxY - minY + 1 }
 }
 
-private let sourceDir = "/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924"
+private func resolveSourceDir(repoRoot: String) -> String {
+    let args = CommandLine.arguments
+    if let sourceFlagIndex = args.firstIndex(of: "--source"),
+       sourceFlagIndex + 1 < args.count {
+        return args[sourceFlagIndex + 1]
+    }
+    if let envDir = ProcessInfo.processInfo.environment["SPRITE_SOURCE_DIR"],
+       !envDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return envDir
+    }
+    return "\(repoRoot)/scripts/raw_sheets"
+}
+
 private let repoRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
     .path
+private let sourceDir = resolveSourceDir(repoRoot: repoRoot)
 private let spritesOutputDir = "\(repoRoot)/Resources/Characters/luffy/sprites"
 private let iconOutputPath = "\(repoRoot)/Resources/Characters/luffy/straw_hat.png"
 private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet_v5.png"
@@ -746,6 +759,11 @@ func generateQAContactSheet(
 // MARK: - Main Execution
 
 func run() throws {
+    guard FileManager.default.fileExists(atPath: sourceDir) else {
+        throw NSError(domain: "SpriteProcessor", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Source sprite directory not found at '\(sourceDir)'. Usage: swift scripts/process_sprites.swift --source /path/to/raw_sheets"
+        ])
+    }
     let inset = 4
     var qaItems: [(label: String, image: CGImage)] = []
     var writtenFiles: [(path: String, width: Int, height: Int, info: String)] = []

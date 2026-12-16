@@ -1,7 +1,7 @@
 # Engineering Handoff Document — **GomuDesk**
 **Target Platform:** macOS (Apple Silicon & Intel, native Swift + AppKit)
-**Workspace Target:** `/Users/bkayyy/.gemini/antigravity/scratch/gomudesk` *(recommended)*
-**Primary Spec:** [luffy_desktop_pet_fsd.md](file:///Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924/luffy_desktop_pet_fsd.md)
+**Workspace Target:** `mac-and-chibi` repository root
+**Primary Spec:** [FSD.md](FSD.md)
 
 ---
 

@@ -155,7 +155,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         }
         XCTAssertTrue(physics.isWallClinging)
         XCTAssertEqual(physics.wallClingSide, .left)
-        XCTAssertEqual(physics.position.x, screen.playableFrame.minX + 34, accuracy: 2.0)
+        XCTAssertEqual(physics.position.x, screen.playableFrame.minX + 68 * 0.24, accuracy: 2.0)
 
         // Settle the exit push-off jump from wallCling back onto the floor
         for _ in 0..<180 {
@@ -377,6 +377,49 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         }
         XCTAssertTrue(physics.isMenuBarPlayHanging)
         XCTAssertNil(physics.shadowSurfaceY, "Shadow should disappear while hanging from menu bar")
+    }
+
+    @MainActor
+    func testWallClimbAndClingFlushToEdgesAndNoExtraHandOrShadowWhileHanging() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            playableFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            isMenuBarVisible: true
+        )
+        let world = WorldState(screen: screen)
+        let climbPres = IntentPresentation(primarySprite: .wall_climb_0, speedCoupledFrames: true)
+
+        // Left wall climb attaches flush at minX + 68 * 0.24 facing left (facingRight == false)
+        let leftPhysics = PhysicsEngine(initialPosition: CGPoint(x: 300, y: 40), characterSize: 68)
+        for _ in 0..<180 {
+            leftPhysics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .left), presentation: climbPres, world: world)
+        }
+        XCTAssertEqual(leftPhysics.position.x, screen.playableFrame.minX + 68 * 0.24, accuracy: 2.0)
+        XCTAssertFalse(leftPhysics.facingRight)
+        XCTAssertNil(leftPhysics.shadowSurfaceY)
+
+        // Right wall climb attaches flush at maxX - 68 * 0.24 facing right (facingRight == true)
+        let rightPhysics = PhysicsEngine(initialPosition: CGPoint(x: 900, y: 40), characterSize: 68)
+        for _ in 0..<180 {
+            rightPhysics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .right), presentation: climbPres, world: world)
+        }
+        XCTAssertEqual(rightPhysics.position.x, screen.playableFrame.maxX - 68 * 0.24, accuracy: 2.0)
+        XCTAssertTrue(rightPhysics.facingRight)
+        XCTAssertNil(rightPhysics.shadowSurfaceY)
+
+        // Hanging from menu bar must NEVER show an extra rubber arm or ground shadow (including during launch!)
+        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
+        let hangPhysics = PhysicsEngine(initialPosition: CGPoint(x: 500, y: 40), characterSize: 68)
+        for _ in 0..<60 {
+            hangPhysics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 500), presentation: hangPres, world: world)
+            XCTAssertNil(hangPhysics.shadowSurfaceY, "Shadow must stay hidden during menuBarHangPlay launch and hang")
+        }
+        XCTAssertTrue(hangPhysics.isMenuBarPlayHanging)
+        XCTAssertFalse(hangPhysics.isSlingshotting)
+        XCTAssertNil(hangPhysics.rubberArmStart)
+        XCTAssertNil(hangPhysics.rubberArmEnd)
+        XCTAssertNil(hangPhysics.shadowSurfaceY)
     }
 
     @MainActor

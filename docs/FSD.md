@@ -2,8 +2,8 @@
 ## Project Codename: **GomuDesk** — *"Your Mac, Turned Into a Living Person"*
 
 > [!NOTE]
-> **Status:** Design Complete & Handoff-Ready (v5 — Zero code written yet).
-> **Companion Engineering Guide:** [HANDOFF.md](file:///Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924/HANDOFF.md)
+> **Status:** v1.0.0 Shipped — Original Design Specification (archived reference).
+> **Companion Engineering Guide:** [HANDOFF.md](HANDOFF.md)
 > **Core Vision:** Luffy is an **autonomous, living embodiment of your Mac** powered by a **pluggable, character-agnostic Brain** so future characters can reuse the exact same intelligence layer.
 
 ---
@@ -13,17 +13,17 @@
 ### 1.1 Desktop Experience & Minimal Menu Bar
 High-clarity 32-bit chibi art living directly on your macOS desktop, controlled via a minimal **Straw Hat icon** in the top menu bar.
 
-![macOS Desktop Mockup showing pixel-art Luffy near the Dock and the native Straw Hat menu bar popover](/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924/luffy_desktop_mockup_1797360884316.jpg)
+![macOS Desktop Mockup showing pixel-art Luffy near the Dock and the native Straw Hat menu bar popover](art/luffy_desktop_mockup_1797360884316.jpg)
 
 ### 1.2 Core Animation & Personality Poses
 Crisp Retina (`@2x` / `@3x`) sprites, silent with occasional comic bubbles.
 
-![Luffy 32-bit chibi pixel-art sprite sheet with 6 poses: Walk/Run, Idle/Sit, Nap, Meat, Gomu Grab, and Gear 2](/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924/luffy_sprite_sheet_v2_1797361664334.jpg)
+![Luffy 32-bit chibi pixel-art sprite sheet with 6 poses: Walk/Run, Idle/Sit, Nap, Meat, Gomu Grab, and Gear 2](art/luffy_sprite_sheet_v2_1797361664334.jpg)
 
 ### 1.3 Signature "Smart Mac" Moments (Clean Prop-Free Sprites)
 Physical, spatial reactions tied directly to real macOS UI elements (menu bar icons, app windows, and drag-and-drop). **Strict Art Rule:** Pure character sprites only (plus tiny sparkles/sweat/comic bubbles) — **no extra ground or floating props** (no bowls, bones, or floating file icons).
 
-![Clean prop-free Smart Mac concept sheet showing Low Battery menu bar hang, Battery 100% Full giant belly, Drop to Copy catch, and Window Perch](/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924/luffy_smart_mac_clean_1797366030167.jpg)
+![Clean prop-free Smart Mac concept sheet showing Low Battery menu bar hang, Battery 100% Full giant belly, Drop to Copy catch, and Window Perch](art/luffy_smart_mac_clean_1797366030167.jpg)
 
 ---
 
@@ -195,4 +195,4 @@ Because Luffy is aware of your Mac's windows and state, here is the exact macOS 
 ---
 
 ## 8. Handoff Status
-All core product requirements, visual direction, pluggable Brain architecture, and all **28 approved Smart Mac behaviors** (`S1`–`S6`, `S8`–`S29`) are locked and ready for implementation. See [HANDOFF.md](file:///Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-43bb-8c83-87e7e39b7924/HANDOFF.md) for the exact Swift/AppKit module layout, macOS sensor APIs, `bubbles.json` schema, and milestone build plan.
+All core product requirements, visual direction, pluggable Brain architecture, and all **28 approved Smart Mac behaviors** (`S1`–`S6`, `S8`–`S29`) are locked and ready for implementation. See [HANDOFF.md](HANDOFF.md) for the exact Swift/AppKit module layout, macOS sensor APIs, `bubbles.json` schema, and milestone build plan.

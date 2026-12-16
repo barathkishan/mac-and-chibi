@@ -452,7 +452,7 @@ public final class PetOverlayController {
             return .wall_cling
         }
         if physics.isWallClimbing {
-            return Int(physics.climbDistance / 20) % 2 == 0 ? .wall_climb_0 : .wall_climb_1
+            return Int(physics.climbDistance / 14) % 2 == 0 ? .wall_climb_0 : .wall_climb_1
         }
         if physics.isMenuBarPlayHanging {
             let index = Int(animationElapsed / 0.36) % 2
@@ -678,7 +678,7 @@ public final class PetOverlayController {
             y: physics.position.y + physics.characterSize * 0.5
         )
         let dist = hypot(mouseLocation.x - luffyCenter.x, mouseLocation.y - luffyCenter.y)
-        let dodgeRadius = max(85, physics.characterSize * 1.25)
+        let dodgeRadius = max(58, physics.characterSize * 0.85)
 
         let isDodgingIntent: Bool
         if case .dodgeCursor = latestIntent {
@@ -695,7 +695,7 @@ public final class PetOverlayController {
             || physics.isMenuBarPlayHanging
 
         if dist <= dodgeRadius,
-           cursorSpeed >= 480,
+           cursorSpeed >= 1150,
            !physics.isDodgingCursor,
            !isDodgingIntent,
            !isAirborne {

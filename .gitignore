@@ -1,8 +1,25 @@
+# Swift & Xcode
 .build/
 .swiftpm/
-dist/
 DerivedData/
 *.xcuserstate
-.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+
+# Build & Release Artifacts
+dist/
+*.dmg
+*.dmg.sha256
+*.app/
+*.iconset/
+
+# Raw / Temporary Asset Generation
 scripts/raw_sheets/
 scripts/sprite_qa_sheet*.png
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

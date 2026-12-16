@@ -798,8 +798,8 @@ private final class EffectsCanvasView: NSView {
         }
         if let start = rubberArmStart, let end = rubberArmEnd {
             let length = hypot(end.x - start.x, end.y - start.y)
-            let whipAmp = min(20.0, max(3.5, length * 0.085))
-            let pad = max(28, characterSize * 0.46) + whipAmp
+            let whipAmp = min(6.0, max(2.0, length * 0.02))
+            let pad = max(20, characterSize * 0.34) + whipAmp
             let armRect = CGRect(
                 x: min(start.x, end.x) - pad,
                 y: min(start.y, end.y) - pad,
@@ -971,11 +971,11 @@ private final class EffectsCanvasView: NSView {
     private func groundShadowGeometry() -> (outer: CGRect, inner: CGRect, heightFactor: CGFloat)? {
         guard !isEffectsHidden, let shadowY = localShadowY else { return nil }
         let heightAbove = max(0, characterBottomCenter.y - shadowY)
-        let heightFactor = max(0.0, 1.0 - heightAbove / 260.0)
+        let heightFactor = max(0.0, 1.0 - heightAbove / 130.0)
         guard heightFactor > 0.02 else { return nil }
 
-        let width = characterSize * (0.18 + 0.38 * heightFactor)
-        let height = max(3.5, width * 0.24)
+        let width = characterSize * (0.18 + 0.34 * heightFactor)
+        let height = max(3.5, width * 0.22)
         let centerX = characterBottomCenter.x
         let centerY = shadowY - 1.5
 
@@ -985,8 +985,8 @@ private final class EffectsCanvasView: NSView {
             width: width,
             height: height
         )
-        let innerWidth = width * 0.62
-        let innerHeight = max(2.2, height * 0.58)
+        let innerWidth = width * 0.58
+        let innerHeight = max(2.0, height * 0.55)
         let inner = CGRect(
             x: centerX - innerWidth * 0.5,
             y: centerY - innerHeight * 0.5,
@@ -997,11 +997,21 @@ private final class EffectsCanvasView: NSView {
     }
 
     private func drawGroundShadow(_ shadow: (outer: CGRect, inner: CGRect, heightFactor: CGFloat)) {
-        NSColor.black.withAlphaComponent(0.18 * shadow.heightFactor).setFill()
-        NSBezierPath(ovalIn: shadow.outer).fill()
+        guard let context = NSGraphicsContext.current else { return }
+        let centerColor = NSColor.black.withAlphaComponent(0.16 * shadow.heightFactor)
+        let edgeColor = NSColor.black.withAlphaComponent(0.0)
+        guard let gradient = NSGradient(starting: centerColor, ending: edgeColor) else { return }
 
-        NSColor.black.withAlphaComponent(0.26 * shadow.heightFactor).setFill()
-        NSBezierPath(ovalIn: shadow.inner).fill()
+        context.saveGraphicsState()
+        NSBezierPath(ovalIn: shadow.outer).addClip()
+        gradient.draw(
+            fromCenter: CGPoint(x: shadow.outer.midX, y: shadow.outer.midY),
+            radius: 0,
+            toCenter: CGPoint(x: shadow.outer.midX, y: shadow.outer.midY),
+            radius: max(shadow.outer.width, shadow.outer.height) * 0.52,
+            options: []
+        )
+        context.restoreGraphicsState()
     }
 
     private func drawDashJumpStreak(from start: CGPoint, to end: CGPoint) {
@@ -1143,40 +1153,41 @@ private final class EffectsCanvasView: NSView {
     }
 
     private func drawRubberArm(from start: CGPoint, to end: CGPoint) {
-        let baseHalfWidth = max(3.6, characterSize * 0.068)
-        let outlineWidth = max(1.8, characterSize * 0.032)
-
+        let minVisibleLength = max(16.0, characterSize * 0.44)
         let dx = end.x - start.x
         let dy = end.y - start.y
         let length = hypot(dx, dy)
-        guard length > 2 else { return }
+        guard length >= minVisibleLength else { return }
+
+        let baseHalfWidth = max(2.2, characterSize * 0.036)
+        let outlineWidth = max(1.2, characterSize * 0.020)
 
         let ux = dx / length
         let uy = dy / length
         let nx = -uy
         let ny = ux
 
-        // High-frequency perpendicular whip oscillation along a smooth cubic S-curve
-        let whipAmplitude = min(16.0, max(3.0, length * 0.065))
-        let wave = sin(CGFloat(animationTime) * 32.0) * whipAmplitude
-            + sin(CGFloat(animationTime) * 52.0) * (whipAmplitude * 0.25)
-        let sag = min(10.0, length * 0.04)
+        // Clean taut elastic line with gentle subtle bow (no jittery zigzag)
+        let bow = min(3.0, length * 0.015) * sin(CGFloat(animationTime) * 10.0)
+        let sag = min(4.0, length * 0.018)
 
         let c1 = CGPoint(
-            x: start.x + dx * 0.33 + nx * wave,
-            y: start.y + dy * 0.33 + ny * wave - sag * 0.5
+            x: start.x + dx * 0.33 + nx * bow,
+            y: start.y + dy * 0.33 + ny * bow - sag * 0.5
         )
         let c2 = CGPoint(
-            x: start.x + dx * 0.67 - nx * wave * 0.75,
-            y: start.y + dy * 0.67 - ny * wave * 0.75 - sag * 0.6
+            x: start.x + dx * 0.67 + nx * (bow * 0.65),
+            y: start.y + dy * 0.67 + ny * (bow * 0.65) - sag * 0.6
         )
 
         // Build closed tapered ribbon polygon along the cubic Bezier
-        let steps = 18
+        let steps = 16
         var leftPoints: [CGPoint] = []
         var rightPoints: [CGPoint] = []
+        var highlightPoints: [CGPoint] = []
         leftPoints.reserveCapacity(steps + 1)
         rightPoints.reserveCapacity(steps + 1)
+        highlightPoints.reserveCapacity(steps + 1)
 
         var endTangent = CGPoint(x: ux, y: uy)
 
@@ -1193,13 +1204,13 @@ private final class EffectsCanvasView: NSView {
             let px = -ty
             let py = tx
 
-            // Elastic mid-stretch pinch and tapered wrist leading into the fist
-            let stretchFactor = 1.0 - min(0.30, length / 900.0) * sin(t * .pi)
-            let wristTaper = 1.0 - 0.44 * pow(t, 1.35)
+            let stretchFactor = 1.0 - min(0.24, length / 950.0) * sin(t * .pi)
+            let wristTaper = 1.0 - 0.36 * pow(t, 1.35)
             let hw = baseHalfWidth * stretchFactor * wristTaper
 
             leftPoints.append(CGPoint(x: pt.x + px * hw, y: pt.y + py * hw))
             rightPoints.append(CGPoint(x: pt.x - px * hw, y: pt.y - py * hw))
+            highlightPoints.append(CGPoint(x: pt.x + px * (hw * 0.35), y: pt.y + py * (hw * 0.35)))
         }
 
         let armRibbon = NSBezierPath()
@@ -1214,20 +1225,31 @@ private final class EffectsCanvasView: NSView {
         armRibbon.lineJoinStyle = .round
         armRibbon.lineCapStyle = .round
 
-        // Stroke outer dark comic border, then fill skin interior for a clean seam-free outline
+        // Clean comic ink outline + warm cel-shaded fill + subtle top sheen
         Self.outlineColor.setStroke()
-        armRibbon.lineWidth = outlineWidth * 2
+        armRibbon.lineWidth = outlineWidth * 1.9
         armRibbon.stroke()
 
         Self.skinColor.setFill()
         armRibbon.fill()
 
-        // Expressive Gomu Gomu fist tip oriented along arrival tangent
+        let sheen = NSBezierPath()
+        sheen.move(to: highlightPoints[0])
+        for i in 1...steps {
+            sheen.line(to: highlightPoints[i])
+        }
+        sheen.lineCapStyle = .round
+        sheen.lineJoinStyle = .round
+        NSColor(calibratedRed: 1.0, green: 0.87, blue: 0.74, alpha: 0.45).setStroke()
+        sheen.lineWidth = max(1.0, baseHalfWidth * 0.42)
+        sheen.stroke()
+
+        // Compact chibi fist oriented along arrival tangent
         drawExpressiveFist(at: end, direction: endTangent, outlineWidth: outlineWidth)
     }
 
     private func drawExpressiveFist(at center: CGPoint, direction: CGPoint, outlineWidth: CGFloat) {
-        let fistRadius = max(5.6, characterSize * 0.092)
+        let fistRadius = max(3.6, characterSize * 0.056)
         let angle = atan2(direction.y, direction.x)
 
         guard let context = NSGraphicsContext.current else { return }
@@ -1239,31 +1261,40 @@ private final class EffectsCanvasView: NSView {
         transform.rotate(byRadians: angle)
         transform.concat()
 
-        // Slightly broader across knuckles (local Y) than wrist-to-front (local X)
         let fistRect = CGRect(
-            x: -fistRadius * 0.72,
-            y: -fistRadius * 0.96,
-            width: fistRadius * 1.68,
-            height: fistRadius * 1.92
+            x: -fistRadius * 0.62,
+            y: -fistRadius * 0.75,
+            width: fistRadius * 1.45,
+            height: fistRadius * 1.50
         )
-        let fistPath = NSBezierPath(roundedRect: fistRect, xRadius: fistRadius * 0.78, yRadius: fistRadius * 0.85)
+        let fistPath = NSBezierPath(roundedRect: fistRect, xRadius: fistRadius * 0.64, yRadius: fistRadius * 0.68)
         Self.skinColor.setFill()
         fistPath.fill()
+
+        // Subtle warm knuckle sheen
+        let sheenRect = CGRect(
+            x: -fistRadius * 0.30,
+            y: fistRadius * 0.05,
+            width: fistRadius * 0.75,
+            height: fistRadius * 0.46
+        )
+        let sheenPath = NSBezierPath(ovalIn: sheenRect)
+        NSColor(calibratedRed: 1.0, green: 0.87, blue: 0.74, alpha: 0.42).setFill()
+        sheenPath.fill()
+
         Self.outlineColor.setStroke()
         fistPath.lineWidth = outlineWidth
         fistPath.stroke()
 
-        // Knuckle crease & tucked thumb detail
+        // Two minimal finger creases for crisp chibi look
         let creasePath = NSBezierPath()
-        creasePath.move(to: CGPoint(x: -fistRadius * 0.12, y: -fistRadius * 0.42))
-        creasePath.line(to: CGPoint(x: fistRadius * 0.36, y: -fistRadius * 0.42))
-        creasePath.move(to: CGPoint(x: -fistRadius * 0.08, y: 0))
-        creasePath.line(to: CGPoint(x: fistRadius * 0.42, y: 0))
-        creasePath.move(to: CGPoint(x: -fistRadius * 0.12, y: fistRadius * 0.42))
-        creasePath.line(to: CGPoint(x: fistRadius * 0.36, y: fistRadius * 0.42))
+        creasePath.move(to: CGPoint(x: -fistRadius * 0.04, y: -fistRadius * 0.28))
+        creasePath.line(to: CGPoint(x: fistRadius * 0.34, y: -fistRadius * 0.28))
+        creasePath.move(to: CGPoint(x: -fistRadius * 0.04, y: fistRadius * 0.22))
+        creasePath.line(to: CGPoint(x: fistRadius * 0.34, y: fistRadius * 0.22))
         creasePath.lineCapStyle = .round
-        Self.outlineColor.withAlphaComponent(0.75).setStroke()
-        creasePath.lineWidth = max(1.0, outlineWidth * 0.55)
+        Self.outlineColor.withAlphaComponent(0.72).setStroke()
+        creasePath.lineWidth = max(0.9, outlineWidth * 0.55)
         creasePath.stroke()
     }
 

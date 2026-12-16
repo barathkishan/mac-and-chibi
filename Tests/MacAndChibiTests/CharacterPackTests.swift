@@ -45,12 +45,12 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(
             pack.personalityWeights,
             PersonalityWeights(
-                energyDecayRate: 0.75,
-                curiosityBias: 1.45,
-                playfulnessBias: 1.65,
-                napBias: 0.85,
-                acrobaticsBias: 1.75,
-                impulsivenessBias: 1.55
+                energyDecayRate: 0.90,
+                curiosityBias: 1.05,
+                playfulnessBias: 1.05,
+                napBias: 1.00,
+                acrobaticsBias: 0.92,
+                impulsivenessBias: 0.85
             )
         )
         XCTAssertEqual(pack.menuBarIconName, "straw_hat")
@@ -594,6 +594,30 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertNil(store.lastLoadError)
         XCTAssertEqual(resetMap["warnLowBattery"], ["Hungry..."])
         XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Hungry...")
+    }
+
+    func testProductionResourcesAppIconAndInfoPlist() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let icnsURL = repoRoot.appendingPathComponent("Resources/AppIcon.icns")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: icnsURL.path), "Missing Resources/AppIcon.icns")
+        let icnsData = try Data(contentsOf: icnsURL)
+        XCTAssertGreaterThan(icnsData.count, 10_000, "Resources/AppIcon.icns appears unexpectedly small")
+        XCTAssertEqual([UInt8](icnsData.prefix(4)), [0x69, 0x63, 0x6E, 0x73], "AppIcon.icns must start with 'icns' magic bytes")
+
+        let plistURL = repoRoot.appendingPathComponent("Resources/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let rawPlist = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)
+        let dict = try XCTUnwrap(rawPlist as? [String: Any])
+
+        XCTAssertEqual(dict["CFBundleIconFile"] as? String, "AppIcon")
+        XCTAssertEqual(dict["CFBundleShortVersionString"] as? String, "1.0.0")
+        XCTAssertEqual(dict["CFBundleIdentifier"] as? String, "com.macandchibi.app")
+        XCTAssertEqual(dict["LSUIElement"] as? Bool, true)
+        XCTAssertEqual(dict["NSSupportsAutomaticTermination"] as? Bool, false)
     }
 }
 

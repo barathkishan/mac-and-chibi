@@ -366,10 +366,10 @@ public final class PetCanvasView: NSView {
                 : aspectFitBottomAnchoredRect(for: image.size, inside: spriteBounds)
             let isMidAirRotation = abs(rotationRadians) > 0.18
             let pivot: CGPoint
-            if isMidAirRotation {
-                pivot = CGPoint(x: drawRect.midX, y: drawRect.midY)
-            } else if isTopAnchored {
+            if isTopAnchored {
                 pivot = CGPoint(x: drawRect.midX, y: drawRect.maxY)
+            } else if isMidAirRotation {
+                pivot = CGPoint(x: drawRect.midX, y: drawRect.midY)
             } else {
                 pivot = CGPoint(x: drawRect.midX, y: drawRect.minY)
             }

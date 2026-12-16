@@ -24,6 +24,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var bubbleExpiresAt: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let currentPID = ProcessInfo.processInfo.processIdentifier
+            let duplicates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != currentPID }
+            if !duplicates.isEmpty {
+                NSApplication.shared.terminate(nil)
+                return
+            }
+        }
+
         let initialSize = loadSavedCharacterSize()
 
         let registry = CharacterRegistry(packs: [LuffyCharacterPack()])

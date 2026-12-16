@@ -10,12 +10,12 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
         displayName: "Monkey D. Luffy",
         traversalStyle: .rubberSlingshot,
         personalityWeights: PersonalityWeights(
-            energyDecayRate: 0.75,
-            curiosityBias: 1.45,
-            playfulnessBias: 1.65,
-            napBias: 0.85,
-            acrobaticsBias: 1.75,
-            impulsivenessBias: 1.55
+            energyDecayRate: 0.90,
+            curiosityBias: 1.05,
+            playfulnessBias: 1.05,
+            napBias: 1.00,
+            acrobaticsBias: 0.92,
+            impulsivenessBias: 0.85
         ),
         menuBarIconName: "straw_hat"
     )

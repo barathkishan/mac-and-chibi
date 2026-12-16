@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/update (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish DMG Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run full verification & guardrails
+        run: make verify SWIFT_FLAGS=""
+
+      - name: Build signed .app, DMG installer & SHA-256 checksum
+        run: SWIFT_BUILD_FLAGS="" ./scripts/build_dmg.sh
+
+      - name: Publish or update GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              "dist/Mac-and-Chibi.dmg" \
+              "dist/Mac-and-Chibi.dmg.sha256" \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              "dist/Mac-and-Chibi.dmg" \
+              "dist/Mac-and-Chibi.dmg.sha256" \
+              --title "Mac & Chibi $TAG_NAME" \
+              --generate-notes
+          fi
