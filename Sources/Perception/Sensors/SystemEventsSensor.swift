@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CoreGraphics
 import CoreAudio
 import AudioToolbox
 import MacAndChibiCore
@@ -60,6 +61,9 @@ internal final class SystemEventsSensor {
     private var capsLockTypingStartDate: Date?
     private var lastCapsLockKeyDownDate: Date?
     private var recentKeyDownDates: [Date] = []
+    private var lastSampleDate: Date?
+    private var sustainedKeyDownTypingSeconds: TimeInterval = 0
+    private var hasObservedGlobalKeyEvents = false
     private var reportedCrashFiles: Set<String> = []
 
     private let diagnosticReportsURL: URL
@@ -67,7 +71,7 @@ internal final class SystemEventsSensor {
 
     init() {
         self.isDarkMode = Self.readIsDarkMode()
-        self.isCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
+        self.isCapsLockOn = Self.readIsCapsLockOn()
         self.diagnosticReportsURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
     }
@@ -81,11 +85,14 @@ internal final class SystemEventsSensor {
         isRunning = true
 
         isDarkMode = Self.readIsDarkMode()
-        isCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
+        isCapsLockOn = Self.readIsCapsLockOn()
         capsLockTypingSeconds = 0
         capsLockTypingStartDate = nil
         lastCapsLockKeyDownDate = nil
         recentKeyDownDates = []
+        lastSampleDate = Date()
+        sustainedKeyDownTypingSeconds = 0
+        hasObservedGlobalKeyEvents = false
 
         installThemeObserver()
         installCrashObserver()
@@ -100,11 +107,18 @@ internal final class SystemEventsSensor {
         capsLockTypingStartDate = nil
         lastCapsLockKeyDownDate = nil
         recentKeyDownDates = []
+        lastSampleDate = nil
+        sustainedKeyDownTypingSeconds = 0
+        hasObservedGlobalKeyEvents = false
         cleanupState.invalidateAll()
     }
 
     func sample(now: Date = Date()) -> Snapshot {
         let (volume, muted) = Self.readAudioVolumeAndMute()
+
+        let rawDt = lastSampleDate.map { now.timeIntervalSince($0) } ?? 1.0
+        let dt = min(max(rawDt, 0), 5.0)
+        lastSampleDate = now
 
         // Sync dark mode in case UserDefaults refreshed just after the distributed notification.
         let currentDarkMode = Self.readIsDarkMode()
@@ -113,29 +127,51 @@ internal final class SystemEventsSensor {
             onEvent?(.themeChanged(isLight: !currentDarkMode))
         }
 
-        // Sync Caps Lock state via NSEvent.modifierFlags so it works even without Input Monitoring.
-        isCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
-        if !isCapsLockOn {
+        // Permission-free Caps Lock + keyDown recency via CGEventSource (.combinedSessionState).
+        isCapsLockOn = Self.readIsCapsLockOn()
+        let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let cgKeyRecentlyPressed = keyIdle.isFinite && keyIdle >= 0 && keyIdle < 2.5
+
+        if !isCapsLockOn || rawDt > 10.0 {
             capsLockTypingStartDate = nil
             lastCapsLockKeyDownDate = nil
             capsLockTypingSeconds = 0
-        } else if let start = capsLockTypingStartDate, let last = lastCapsLockKeyDownDate {
-            if now.timeIntervalSince(last) <= 3.0 {
-                capsLockTypingSeconds = max(0, now.timeIntervalSince(start))
+        } else {
+            let monitorKeyRecentlyPressed = lastCapsLockKeyDownDate.map { now.timeIntervalSince($0) <= 2.5 } ?? false
+            if cgKeyRecentlyPressed || monitorKeyRecentlyPressed {
+                if capsLockTypingStartDate == nil {
+                    let initialBackdate = cgKeyRecentlyPressed ? min(keyIdle, 1.0) : 0
+                    capsLockTypingStartDate = now.addingTimeInterval(-initialBackdate)
+                }
+                if let start = capsLockTypingStartDate {
+                    capsLockTypingSeconds = max(capsLockTypingSeconds, now.timeIntervalSince(start))
+                }
             } else {
                 capsLockTypingStartDate = nil
                 lastCapsLockKeyDownDate = nil
                 capsLockTypingSeconds = 0
             }
-        } else {
-            capsLockTypingSeconds = 0
         }
 
-        // S11: deep-work rapid typing cadence (>= 18 keys in the last 6s, active within 2.5s).
+        // S11: deep-work rapid typing cadence (>= 18 keys in the last 6s, active within 2.5s),
+        // with permission-free sustained keyDown streak fallback when global monitor has no events.
         let windowCutoff = now.addingTimeInterval(-6.0)
         recentKeyDownDates.removeAll { $0 < windowCutoff }
-        let isDeepWorkTyping = recentKeyDownDates.count >= 18
+
+        if rawDt > 10.0 {
+            sustainedKeyDownTypingSeconds = 0
+        } else if keyIdle.isFinite && keyIdle >= 0 && keyIdle <= 1.2 {
+            sustainedKeyDownTypingSeconds += dt
+        } else if !cgKeyRecentlyPressed {
+            sustainedKeyDownTypingSeconds = 0
+        }
+
+        let monitorDeepWork = recentKeyDownDates.count >= 18
             && (recentKeyDownDates.last.map { now.timeIntervalSince($0) <= 2.5 } ?? false)
+        let permissionFreeDeepWork = !hasObservedGlobalKeyEvents
+            && sustainedKeyDownTypingSeconds >= 6.0
+            && cgKeyRecentlyPressed
+        let isDeepWorkTyping = monitorDeepWork || permissionFreeDeepWork
 
         return Snapshot(
             outputVolume: volume,
@@ -245,7 +281,9 @@ internal final class SystemEventsSensor {
             capsLockTypingSeconds = 0
         }
 
-        guard type == .keyDown, !isShortcutChord else { return }
+        guard type == .keyDown else { return }
+        hasObservedGlobalKeyEvents = true
+        guard !isShortcutChord else { return }
 
         recentKeyDownDates.append(now)
         if recentKeyDownDates.count > 128 {
@@ -347,6 +385,11 @@ internal final class SystemEventsSensor {
     private static func readIsDarkMode() -> Bool {
         UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?
             .caseInsensitiveCompare("Dark") == .orderedSame
+    }
+
+    private static func readIsCapsLockOn() -> Bool {
+        CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+            || NSEvent.modifierFlags.contains(.capsLock)
     }
 
     private static func readAudioVolumeAndMute() -> (volume: Float, isMuted: Bool) {

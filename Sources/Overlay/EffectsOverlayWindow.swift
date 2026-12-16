@@ -239,13 +239,29 @@ private final class EffectsCanvasView: NSView {
     var characterSize: CGFloat = 68
     var particles: [EffectParticle] = []
 
+    private var animationTime: TimeInterval = 0
     private var spawnAccumulator: TimeInterval = 0
     private var lastEffectsDirtyRect: CGRect = .null
+    private var previousParticleKind: ParticleKind = .none
+
+    // Incoming phone parcel arc state
+    private var isParcelActive: Bool = false
+    private var parcelElapsed: TimeInterval = 0
+    private var lastCallerIntentElapsed: TimeInterval = 0
+    private var hasParcelBurst: Bool = false
+    private var parcelStartPoint: CGPoint = .zero
+    private var parcelEndPoint: CGPoint = .zero
+
+    private static let parcelArcDuration: TimeInterval = 0.45
 
     private static let skinColor = NSColor(calibratedRed: 0.957, green: 0.745, blue: 0.588, alpha: 1.0)
     private static let outlineColor = NSColor(calibratedRed: 0.176, green: 0.110, blue: 0.078, alpha: 1.0)
     private static let goldSparkleColor = NSColor(calibratedRed: 1.0, green: 0.87, blue: 0.30, alpha: 1.0)
     private static let sweatBlueColor = NSColor(calibratedRed: 0.48, green: 0.84, blue: 0.96, alpha: 0.95)
+    private static let dustColor = NSColor(calibratedRed: 0.96, green: 0.95, blue: 0.91, alpha: 1.0)
+    private static let impactGoldColor = NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.42, alpha: 1.0)
+    private static let boopPopColor = NSColor(calibratedRed: 1.0, green: 0.76, blue: 0.28, alpha: 1.0)
+    private static let parcelCyanColor = NSColor(calibratedRed: 0.30, green: 0.92, blue: 1.0, alpha: 1.0)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -268,8 +284,11 @@ private final class EffectsCanvasView: NSView {
         characterSize: CGFloat,
         rubberArmLocalStart: CGPoint?,
         rubberArmLocalEnd: CGPoint?,
-        isHidden: Bool
+        isHidden: Bool,
+        triggersIncomingParcelArc: Bool,
+        intentElapsed: TimeInterval
     ) {
+        self.animationTime += max(0, dt)
         self.characterSize = characterSize
         self.rubberArmStart = isHidden ? nil : rubberArmLocalStart
         self.rubberArmEnd = isHidden ? nil : rubberArmLocalEnd
@@ -277,11 +296,24 @@ private final class EffectsCanvasView: NSView {
         if isHidden {
             particles.removeAll(keepingCapacity: true)
             spawnAccumulator = 0
+            previousParticleKind = .none
+            isParcelActive = false
+            parcelElapsed = 0
+            lastCallerIntentElapsed = 0
+            hasParcelBurst = false
         } else {
+            updateIncomingParcelArc(
+                dt: dt,
+                active: triggersIncomingParcelArc,
+                intentElapsed: intentElapsed,
+                characterLocalBottomCenter: characterLocalBottomCenter,
+                characterSize: characterSize
+            )
             updateParticles(
                 dt: dt,
                 kind: particleKind,
                 anchor: characterLocalBottomCenter,
+                rubberArmEnd: rubberArmLocalEnd,
                 size: characterSize
             )
         }
@@ -302,12 +334,77 @@ private final class EffectsCanvasView: NSView {
         }
     }
 
+    private func updateIncomingParcelArc(
+        dt: TimeInterval,
+        active: Bool,
+        intentElapsed: TimeInterval,
+        characterLocalBottomCenter: CGPoint,
+        characterSize: CGFloat
+    ) {
+        guard active else {
+            isParcelActive = false
+            parcelElapsed = 0
+            lastCallerIntentElapsed = 0
+            hasParcelBurst = false
+            return
+        }
+
+        parcelStartPoint = CGPoint(x: bounds.width - 90, y: bounds.height - 90)
+        parcelEndPoint = CGPoint(x: characterLocalBottomCenter.x, y: characterLocalBottomCenter.y + characterSize * 0.9)
+
+        if !isParcelActive || (intentElapsed > 0 && intentElapsed + 0.05 < lastCallerIntentElapsed) {
+            isParcelActive = true
+            hasParcelBurst = false
+            parcelElapsed = intentElapsed > 0 ? intentElapsed : 0
+        } else if intentElapsed > 0 && intentElapsed > lastCallerIntentElapsed {
+            parcelElapsed = intentElapsed
+        } else {
+            parcelElapsed += max(0, dt)
+        }
+        lastCallerIntentElapsed = intentElapsed
+
+        if parcelElapsed >= Self.parcelArcDuration && !hasParcelBurst {
+            hasParcelBurst = true
+            spawnParcelCatchBurst(at: parcelEndPoint, size: characterSize)
+        }
+    }
+
+    private func spawnParcelCatchBurst(at center: CGPoint, size: CGFloat) {
+        let count = 12
+        for i in 0..<count {
+            let angle = (CGFloat(i) / CGFloat(count)) * (.pi * 2) + CGFloat.random(in: -0.18...0.18)
+            let speed = CGFloat.random(in: 52...96)
+            particles.append(
+                EffectParticle(
+                    kind: .sparkles,
+                    position: center,
+                    velocity: CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed),
+                    age: 0,
+                    lifetime: Double.random(in: 0.48...0.72),
+                    baseSize: max(8, size * 0.17),
+                    phase: CGFloat.random(in: 0...6.28),
+                    glyph: ""
+                )
+            )
+        }
+    }
+
     private func updateParticles(
         dt: TimeInterval,
         kind: ParticleKind,
         anchor: CGPoint,
+        rubberArmEnd: CGPoint?,
         size: CGFloat
     ) {
+        if kind != previousParticleKind {
+            spawnAccumulator = 0
+            // Immediate pop when entering discrete burst/boop effects
+            if kind == .boopPop || kind == .impactBurst {
+                spawnAccumulator = 1.0
+            }
+            previousParticleKind = kind
+        }
+
         // Advance & prune existing particles
         for idx in particles.indices.reversed() {
             particles[idx].age += dt
@@ -320,6 +417,15 @@ private final class EffectsCanvasView: NSView {
                 p.velocity.dy -= 130 * dt
             } else if p.kind == .musicNotes {
                 p.velocity.dx = sin(CGFloat(p.age) * 5.0 + p.phase) * 22
+            } else if p.kind == .dustPuff {
+                let drag = max(0, 1.0 - CGFloat(dt) * 2.5)
+                p.velocity.dx *= drag
+                p.phase += CGFloat(dt) * 5.0
+            } else if p.kind == .impactBurst || p.kind == .boopPop {
+                let drag = max(0, 1.0 - CGFloat(dt) * 4.5)
+                p.velocity.dx *= drag
+                p.velocity.dy *= drag
+                p.phase += CGFloat(dt) * 3.5
             } else if p.kind == .clouds {
                 let angle = p.phase + CGFloat(p.age) * 1.8
                 p.position = CGPoint(
@@ -334,7 +440,7 @@ private final class EffectsCanvasView: NSView {
             particles[idx] = p
         }
 
-        guard kind != .none, particles.count < 24 else {
+        guard kind != .none, particles.count < 28 else {
             spawnAccumulator = 0
             return
         }
@@ -357,16 +463,27 @@ private final class EffectsCanvasView: NSView {
             spawnInterval = 0.70
         case .clouds:
             spawnInterval = 0.25
+        case .dustPuff:
+            spawnInterval = 0.11
+        case .impactBurst:
+            spawnInterval = 0.22
+        case .boopPop:
+            spawnInterval = 0.24
         }
 
         spawnAccumulator += dt
         if spawnAccumulator >= spawnInterval {
             spawnAccumulator = 0
-            particles.append(makeParticle(kind: kind, anchor: anchor, size: size))
+            particles.append(makeParticle(kind: kind, anchor: anchor, rubberArmEnd: rubberArmEnd, size: size))
         }
     }
 
-    private func makeParticle(kind: ParticleKind, anchor: CGPoint, size: CGFloat) -> EffectParticle {
+    private func makeParticle(
+        kind: ParticleKind,
+        anchor: CGPoint,
+        rubberArmEnd: CGPoint?,
+        size: CGFloat
+    ) -> EffectParticle {
         let jitterX = CGFloat.random(in: -size * 0.36 ... size * 0.36)
         switch kind {
         case .steam:
@@ -456,6 +573,55 @@ private final class EffectsCanvasView: NSView {
                 phase: phase,
                 glyph: ""
             )
+        case .dustPuff:
+            let side: CGFloat = Bool.random() ? 1 : -1
+            return EffectParticle(
+                kind: .dustPuff,
+                position: CGPoint(
+                    x: anchor.x + side * CGFloat.random(in: size * 0.08 ... size * 0.26),
+                    y: anchor.y + size * CGFloat.random(in: 0.04...0.16)
+                ),
+                velocity: CGVector(
+                    dx: side * CGFloat.random(in: 28...54),
+                    dy: CGFloat.random(in: 12...28)
+                ),
+                age: 0,
+                lifetime: Double.random(in: 0.42...0.64),
+                baseSize: max(6.5, size * 0.13),
+                phase: CGFloat.random(in: 0...6.28),
+                glyph: ""
+            )
+        case .impactBurst:
+            let angle = CGFloat.random(in: 0...(CGFloat.pi * 2))
+            let offset = size * 0.24
+            return EffectParticle(
+                kind: .impactBurst,
+                position: CGPoint(
+                    x: anchor.x + cos(angle) * offset,
+                    y: anchor.y + size * 0.42 + sin(angle) * offset * 0.7
+                ),
+                velocity: CGVector(dx: cos(angle) * 28, dy: sin(angle) * 28),
+                age: 0,
+                lifetime: Double.random(in: 0.34...0.48),
+                baseSize: max(12, size * 0.24),
+                phase: CGFloat.random(in: 0...6.28),
+                glyph: ""
+            )
+        case .boopPop:
+            let target = rubberArmEnd ?? CGPoint(x: anchor.x, y: anchor.y + size * 0.65)
+            return EffectParticle(
+                kind: .boopPop,
+                position: CGPoint(
+                    x: target.x + CGFloat.random(in: -4...4),
+                    y: target.y + CGFloat.random(in: -4...4)
+                ),
+                velocity: CGVector(dx: CGFloat.random(in: -10...10), dy: CGFloat.random(in: 4...14)),
+                age: 0,
+                lifetime: 0.38,
+                baseSize: max(13, size * 0.24),
+                phase: CGFloat.random(in: 0...6.28),
+                glyph: ""
+            )
         case .none:
             return EffectParticle(
                 kind: .none,
@@ -473,7 +639,9 @@ private final class EffectsCanvasView: NSView {
     private func computeActiveEffectsBounds() -> CGRect {
         var rect = CGRect.null
         if let start = rubberArmStart, let end = rubberArmEnd {
-            let pad = max(22, characterSize * 0.35)
+            let length = hypot(end.x - start.x, end.y - start.y)
+            let whipAmp = min(14.0, max(3.0, length * 0.055))
+            let pad = max(28, characterSize * 0.46) + whipAmp
             let armRect = CGRect(
                 x: min(start.x, end.x) - pad,
                 y: min(start.y, end.y) - pad,
@@ -482,8 +650,16 @@ private final class EffectsCanvasView: NSView {
             )
             rect = rect.union(armRect)
         }
+        if isParcelActive && parcelElapsed <= Self.parcelArcDuration + 0.05 {
+            let control = parcelControlPoint(from: parcelStartPoint, to: parcelEndPoint)
+            let minX = min(parcelStartPoint.x, min(parcelEndPoint.x, control.x)) - 34
+            let maxX = max(parcelStartPoint.x, max(parcelEndPoint.x, control.x)) + 34
+            let minY = min(parcelStartPoint.y, min(parcelEndPoint.y, control.y)) - 34
+            let maxY = max(parcelStartPoint.y, max(parcelEndPoint.y, control.y)) + 34
+            rect = rect.union(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
+        }
         for p in particles {
-            let pad = p.baseSize * 1.8
+            let pad = p.baseSize * 2.1
             let pr = CGRect(
                 x: p.position.x - pad,
                 y: p.position.y - pad,
@@ -507,53 +683,228 @@ private final class EffectsCanvasView: NSView {
             drawRubberArm(from: start, to: end)
         }
 
+        if isParcelActive && parcelElapsed <= Self.parcelArcDuration {
+            let progress = CGFloat(min(max(parcelElapsed / Self.parcelArcDuration, 0), 1))
+            drawIncomingParcel(from: parcelStartPoint, to: parcelEndPoint, progress: progress)
+        }
+
         for particle in particles {
             drawParticle(particle)
         }
     }
 
     private func drawRubberArm(from start: CGPoint, to end: CGPoint) {
-        let armThickness = max(6.0, characterSize * 0.115)
-        let outlineWidth = max(2.0, characterSize * 0.036)
+        let baseHalfWidth = max(3.6, characterSize * 0.068)
+        let outlineWidth = max(1.8, characterSize * 0.032)
 
-        // Subtle curved arc for lively elastic feel
         let dx = end.x - start.x
         let dy = end.y - start.y
         let length = hypot(dx, dy)
         guard length > 2 else { return }
 
-        let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
-        let sag = min(14.0, length * 0.06)
-        let control = CGPoint(x: mid.x, y: mid.y - sag)
+        let ux = dx / length
+        let uy = dy / length
+        let nx = -uy
+        let ny = ux
 
-        let armPath = NSBezierPath()
-        armPath.move(to: start)
-        armPath.curve(to: end, controlPoint1: control, controlPoint2: control)
-        armPath.lineCapStyle = .round
-        armPath.lineJoinStyle = .round
+        // High-frequency perpendicular whip oscillation along a smooth cubic S-curve
+        let whipAmplitude = min(14.0, max(2.5, length * 0.055))
+        let wave = sin(CGFloat(animationTime) * 26.0) * whipAmplitude
+        let sag = min(10.0, length * 0.04)
 
-        Self.outlineColor.setStroke()
-        armPath.lineWidth = armThickness + outlineWidth * 2
-        armPath.stroke()
-
-        Self.skinColor.setStroke()
-        armPath.lineWidth = armThickness
-        armPath.stroke()
-
-        // Rounded Gomu Gomu fist tip
-        let fistRadius = armThickness * 0.88
-        let fistRect = CGRect(
-            x: end.x - fistRadius,
-            y: end.y - fistRadius,
-            width: fistRadius * 2,
-            height: fistRadius * 2
+        let c1 = CGPoint(
+            x: start.x + dx * 0.33 + nx * wave,
+            y: start.y + dy * 0.33 + ny * wave - sag * 0.5
         )
-        let fistPath = NSBezierPath(ovalIn: fistRect)
+        let c2 = CGPoint(
+            x: start.x + dx * 0.67 - nx * wave * 0.75,
+            y: start.y + dy * 0.67 - ny * wave * 0.75 - sag * 0.6
+        )
+
+        // Build closed tapered ribbon polygon along the cubic Bezier
+        let steps = 18
+        var leftPoints: [CGPoint] = []
+        var rightPoints: [CGPoint] = []
+        leftPoints.reserveCapacity(steps + 1)
+        rightPoints.reserveCapacity(steps + 1)
+
+        var endTangent = CGPoint(x: ux, y: uy)
+
+        for i in 0...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let pt = cubicBezierPoint(t: t, p0: start, p1: c1, p2: c2, p3: end)
+            let tan = cubicBezierTangent(t: t, p0: start, p1: c1, p2: c2, p3: end)
+            let tanLen = hypot(tan.x, tan.y)
+            let tx = tanLen > 0.001 ? tan.x / tanLen : ux
+            let ty = tanLen > 0.001 ? tan.y / tanLen : uy
+            if i == steps {
+                endTangent = CGPoint(x: tx, y: ty)
+            }
+            let px = -ty
+            let py = tx
+
+            // Slight mid-stretch pinch and tapered wrist leading into the fist
+            let stretchFactor = 1.0 - 0.16 * sin(t * .pi)
+            let wristTaper = 1.0 - 0.44 * pow(t, 1.35)
+            let hw = baseHalfWidth * stretchFactor * wristTaper
+
+            leftPoints.append(CGPoint(x: pt.x + px * hw, y: pt.y + py * hw))
+            rightPoints.append(CGPoint(x: pt.x - px * hw, y: pt.y - py * hw))
+        }
+
+        let armRibbon = NSBezierPath()
+        armRibbon.move(to: leftPoints[0])
+        for i in 1...steps {
+            armRibbon.line(to: leftPoints[i])
+        }
+        for i in (0...steps).reversed() {
+            armRibbon.line(to: rightPoints[i])
+        }
+        armRibbon.close()
+        armRibbon.lineJoinStyle = .round
+        armRibbon.lineCapStyle = .round
+
+        // Stroke outer dark comic border, then fill skin interior for a clean seam-free outline
+        Self.outlineColor.setStroke()
+        armRibbon.lineWidth = outlineWidth * 2
+        armRibbon.stroke()
+
+        Self.skinColor.setFill()
+        armRibbon.fill()
+
+        // Expressive Gomu Gomu fist tip oriented along arrival tangent
+        drawExpressiveFist(at: end, direction: endTangent, outlineWidth: outlineWidth)
+    }
+
+    private func drawExpressiveFist(at center: CGPoint, direction: CGPoint, outlineWidth: CGFloat) {
+        let fistRadius = max(5.6, characterSize * 0.092)
+        let angle = atan2(direction.y, direction.x)
+
+        guard let context = NSGraphicsContext.current else { return }
+        context.saveGraphicsState()
+        defer { context.restoreGraphicsState() }
+
+        let transform = NSAffineTransform()
+        transform.translateX(by: center.x, yBy: center.y)
+        transform.rotate(byRadians: angle)
+        transform.concat()
+
+        // Slightly broader across knuckles (local Y) than wrist-to-front (local X)
+        let fistRect = CGRect(
+            x: -fistRadius * 0.72,
+            y: -fistRadius * 0.96,
+            width: fistRadius * 1.68,
+            height: fistRadius * 1.92
+        )
+        let fistPath = NSBezierPath(roundedRect: fistRect, xRadius: fistRadius * 0.78, yRadius: fistRadius * 0.85)
         Self.skinColor.setFill()
         fistPath.fill()
         Self.outlineColor.setStroke()
         fistPath.lineWidth = outlineWidth
         fistPath.stroke()
+
+        // Knuckle crease & tucked thumb detail
+        let creasePath = NSBezierPath()
+        creasePath.move(to: CGPoint(x: -fistRadius * 0.12, y: -fistRadius * 0.42))
+        creasePath.line(to: CGPoint(x: fistRadius * 0.36, y: -fistRadius * 0.42))
+        creasePath.move(to: CGPoint(x: -fistRadius * 0.08, y: 0))
+        creasePath.line(to: CGPoint(x: fistRadius * 0.42, y: 0))
+        creasePath.move(to: CGPoint(x: -fistRadius * 0.12, y: fistRadius * 0.42))
+        creasePath.line(to: CGPoint(x: fistRadius * 0.36, y: fistRadius * 0.42))
+        creasePath.lineCapStyle = .round
+        Self.outlineColor.withAlphaComponent(0.75).setStroke()
+        creasePath.lineWidth = max(1.0, outlineWidth * 0.55)
+        creasePath.stroke()
+    }
+
+    private func parcelControlPoint(from start: CGPoint, to end: CGPoint) -> CGPoint {
+        let dist = hypot(end.x - start.x, end.y - start.y)
+        let arcLift = min(145, max(56, dist * 0.24))
+        let midY = max(start.y, end.y) + arcLift
+        let clampedY = min(midY, max(start.y, bounds.height - 20))
+        return CGPoint(x: (start.x + end.x) * 0.5, y: clampedY)
+    }
+
+    private func drawIncomingParcel(from start: CGPoint, to end: CGPoint, progress: CGFloat) {
+        let control = parcelControlPoint(from: start, to: end)
+
+        // Glowing golden-cyan streak trail
+        let trailSteps = 6
+        for i in (1...trailSteps).reversed() {
+            let lag = CGFloat(i) * 0.036
+            let sampleT = max(0, progress - lag)
+            let pt = quadBezierPoint(t: sampleT, p0: start, p1: control, p2: end)
+            let fade = 1.0 - CGFloat(i) / CGFloat(trailSteps + 1)
+            let radius = (2.8 + 3.2 * fade)
+            let trailRect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+            let trailColor = (i % 2 == 0)
+                ? Self.parcelCyanColor.withAlphaComponent(0.55 * fade)
+                : Self.goldSparkleColor.withAlphaComponent(0.60 * fade)
+            trailColor.setFill()
+            NSBezierPath(roundedRect: trailRect, xRadius: 2, yRadius: 2).fill()
+        }
+
+        let pos = quadBezierPoint(t: progress, p0: start, p1: control, p2: end)
+        let boxSize: CGFloat = max(14, characterSize * 0.24)
+
+        // Outer golden-cyan glow aura
+        let glowRadius = boxSize * 0.95
+        let glowRect = CGRect(
+            x: pos.x - glowRadius,
+            y: pos.y - glowRadius,
+            width: glowRadius * 2,
+            height: glowRadius * 2
+        )
+        Self.parcelCyanColor.withAlphaComponent(0.32).setFill()
+        NSBezierPath(ovalIn: glowRect).fill()
+
+        // Pixel parcel crate
+        let boxRect = CGRect(
+            x: pos.x - boxSize * 0.5,
+            y: pos.y - boxSize * 0.5,
+            width: boxSize,
+            height: boxSize
+        )
+        let boxPath = NSBezierPath(roundedRect: boxRect, xRadius: 2.5, yRadius: 2.5)
+        Self.parcelCyanColor.setFill()
+        boxPath.fill()
+
+        // Golden ribbon cross
+        let ribbonW = max(2.2, boxSize * 0.22)
+        Self.goldSparkleColor.setFill()
+        NSBezierPath(rect: CGRect(x: pos.x - ribbonW * 0.5, y: boxRect.minY + 1, width: ribbonW, height: boxSize - 2)).fill()
+        NSBezierPath(rect: CGRect(x: boxRect.minX + 1, y: pos.y - ribbonW * 0.5, width: boxSize - 2, height: ribbonW)).fill()
+
+        Self.outlineColor.setStroke()
+        boxPath.lineWidth = 1.6
+        boxPath.stroke()
+    }
+
+    private func cubicBezierPoint(t: CGFloat, p0: CGPoint, p1: CGPoint, p2: CGPoint, p3: CGPoint) -> CGPoint {
+        let u = 1 - t
+        let uu = u * u
+        let tt = t * t
+        let uuu = uu * u
+        let ttt = tt * t
+        return CGPoint(
+            x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+            y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y
+        )
+    }
+
+    private func cubicBezierTangent(t: CGFloat, p0: CGPoint, p1: CGPoint, p2: CGPoint, p3: CGPoint) -> CGPoint {
+        let u = 1 - t
+        let dx = 3 * u * u * (p1.x - p0.x) + 6 * u * t * (p2.x - p1.x) + 3 * t * t * (p3.x - p2.x)
+        let dy = 3 * u * u * (p1.y - p0.y) + 6 * u * t * (p2.y - p1.y) + 3 * t * t * (p3.y - p2.y)
+        return CGPoint(x: dx, y: dy)
+    }
+
+    private func quadBezierPoint(t: CGFloat, p0: CGPoint, p1: CGPoint, p2: CGPoint) -> CGPoint {
+        let u = 1 - t
+        return CGPoint(
+            x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+            y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y
+        )
     }
 
     private func drawParticle(_ p: EffectParticle) {
@@ -584,7 +935,7 @@ private final class EffectsCanvasView: NSView {
         case .sparkles:
             let pulse = 0.6 + 0.55 * abs(sin(CGFloat(p.age) * 9.0 + p.phase))
             let r = p.baseSize * pulse
-            let star = makeFourPointStarPath(center: p.position, outerRadius: r, innerRadius: r * 0.28)
+            let star = makeStarPath(center: p.position, points: 4, outerRadius: r, innerRadius: r * 0.28, rotation: 0)
             Self.goldSparkleColor.withAlphaComponent(alpha).setFill()
             star.fill()
             Self.outlineColor.withAlphaComponent(0.85 * alpha).setStroke()
@@ -609,6 +960,44 @@ private final class EffectsCanvasView: NSView {
             Self.outlineColor.withAlphaComponent(0.65 * alpha).setStroke()
             cloud.lineWidth = 1.1
             cloud.stroke()
+
+        case .dustPuff:
+            let r = p.baseSize * (0.55 + progress * 0.75)
+            let dx = cos(p.phase) * r * 0.42
+            let dy = sin(p.phase) * r * 0.28
+            let lobeA = NSBezierPath(ovalIn: CGRect(x: p.position.x - r * 0.72 + dx, y: p.position.y - r * 0.62 + dy, width: r * 1.44, height: r * 1.24))
+            let lobeB = NSBezierPath(ovalIn: CGRect(x: p.position.x - r * 0.52 - dx, y: p.position.y - r * 0.48 - dy, width: r * 1.04, height: r * 0.96))
+            Self.dustColor.withAlphaComponent(0.84 * alpha).setFill()
+            lobeA.fill()
+            lobeB.fill()
+            NSColor(calibratedWhite: 0.68, alpha: 0.45 * alpha).setStroke()
+            lobeA.lineWidth = 1.0
+            lobeA.stroke()
+
+        case .impactBurst:
+            let burstScale = progress < 0.28 ? (0.45 + (progress / 0.28) * 0.75) : (1.2 - (progress - 0.28) * 0.35)
+            let outerR = p.baseSize * max(0.3, burstScale)
+            let star = makeStarPath(center: p.position, points: 9, outerRadius: outerR, innerRadius: outerR * 0.42, rotation: p.phase)
+            Self.impactGoldColor.withAlphaComponent(0.95 * alpha).setFill()
+            star.fill()
+            Self.outlineColor.withAlphaComponent(0.90 * alpha).setStroke()
+            star.lineWidth = 1.3
+            star.stroke()
+
+        case .boopPop:
+            let popScale = progress < 0.24 ? (0.5 + (progress / 0.24) * 0.75) : (1.25 - (progress - 0.24) * 0.35)
+            let outerR = p.baseSize * max(0.35, popScale)
+            let flash = makeStarPath(center: p.position, points: 6, outerRadius: outerR, innerRadius: outerR * 0.45, rotation: p.phase)
+            Self.boopPopColor.withAlphaComponent(0.95 * alpha).setFill()
+            flash.fill()
+            Self.outlineColor.withAlphaComponent(0.92 * alpha).setStroke()
+            flash.lineWidth = 1.3
+            flash.stroke()
+
+            let coreR = outerR * 0.36
+            let core = NSBezierPath(ovalIn: CGRect(x: p.position.x - coreR, y: p.position.y - coreR, width: coreR * 2, height: coreR * 2))
+            NSColor.white.withAlphaComponent(0.95 * alpha).setFill()
+            core.fill()
 
         case .zzz:
             let scale = 0.85 + progress * 0.35
@@ -644,10 +1033,17 @@ private final class EffectsCanvasView: NSView {
         }
     }
 
-    private func makeFourPointStarPath(center: CGPoint, outerRadius: CGFloat, innerRadius: CGFloat) -> NSBezierPath {
+    private func makeStarPath(
+        center: CGPoint,
+        points: Int,
+        outerRadius: CGFloat,
+        innerRadius: CGFloat,
+        rotation: CGFloat
+    ) -> NSBezierPath {
         let path = NSBezierPath()
-        for i in 0..<8 {
-            let angle = CGFloat(i) * (.pi / 4.0)
+        let vertexCount = max(3, points) * 2
+        for i in 0..<vertexCount {
+            let angle = rotation + CGFloat(i) * (.pi / CGFloat(points))
             let r = (i % 2 == 0) ? outerRadius : innerRadius
             let pt = CGPoint(x: center.x + cos(angle) * r, y: center.y + sin(angle) * r)
             if i == 0 {
@@ -744,7 +1140,9 @@ public final class EffectsOverlayWindow: NSPanel {
         rubberArmEnd: CGPoint?,
         particle: ParticleKind,
         bubbleText: String?,
-        isHidden: Bool
+        isHidden: Bool,
+        triggersIncomingParcelArc: Bool = false,
+        intentElapsed: TimeInterval = 0
     ) {
         // Keep click-through strictly enforced at all times.
         if !ignoresMouseEvents {
@@ -776,6 +1174,10 @@ public final class EffectsOverlayWindow: NSPanel {
             CGPoint(x: $0.x - origin.x, y: $0.y - origin.y)
         }
 
+        let normalizedBubble = bubbleText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let autoParcel = (particle == .sparkles) && normalizedBubble.contains("phone")
+        let effectiveParcelArc = triggersIncomingParcelArc || autoParcel
+
         effectsCanvas.stepAndInvalidate(
             dt: dt,
             particleKind: particle,
@@ -783,7 +1185,9 @@ public final class EffectsOverlayWindow: NSPanel {
             characterSize: characterSize,
             rubberArmLocalStart: localArmStart,
             rubberArmLocalEnd: localArmEnd,
-            isHidden: isHidden
+            isHidden: isHidden,
+            triggersIncomingParcelArc: effectiveParcelArc,
+            intentElapsed: intentElapsed
         )
 
         updateBubble(
@@ -828,7 +1232,13 @@ public final class EffectsOverlayWindow: NSPanel {
         let topQuarterThreshold = windowFrame.minY + windowFrame.height * 0.75
         let spriteTopY = characterBottomCenter.y + characterSize
         let wouldClipMenuBar = spriteTopY + bubbleSize.height + 10 > windowFrame.maxY - screen.menuBarHeight
-        let shouldFlipBelow = (characterBottomCenter.y >= topQuarterThreshold) || wouldClipMenuBar
+        let nearNotch: Bool
+        if let notch = screen.notchRect {
+            nearNotch = spriteTopY + 24 >= notch.minY - 8
+        } else {
+            nearNotch = false
+        }
+        let shouldFlipBelow = (characterBottomCenter.y >= topQuarterThreshold) || wouldClipMenuBar || nearNotch
 
         let tailPlacement: ComicBubbleView.TailPlacement = shouldFlipBelow ? .top : .bottom
         let rawBubbleY = shouldFlipBelow

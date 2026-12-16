@@ -98,15 +98,25 @@ final class BrainTests: XCTestCase {
         XCTAssertNil(brain.notifyUserInteraction(.userDoubleClicked, world: urgent, now: t(1.0)))
         XCTAssertEqual(brain.tick(world: urgent, now: t(1.2)), .dangling)
 
-        // Ending drag restores lower-tier reactions
-        XCTAssertNil(brain.notifyUserInteraction(.userDragEnded(position: CGPoint(x: 300, y: 100)), world: urgent, now: t(1.5)))
-        // After drop, lower tiers resume cleanly
+        // Ending drag triggers .thrown until throwSettled arrives
+        XCTAssertEqual(
+            brain.notifyUserInteraction(.userDragEnded(position: CGPoint(x: 300, y: 100)), world: urgent, now: t(1.5)),
+            .thrown
+        )
+        XCTAssertTrue(brain.isThrown)
+        XCTAssertEqual(brain.tick(world: urgent, now: t(1.55)), .thrown)
+
+        // Settling throw immediately resumes lower-tier reactions with zero delay
         let afterDrop = WorldState(
             power: PowerState(percentage: 7, isPluggedIn: false, hasBattery: true),
             sustainedHighCPUSeconds: 20,
             thermal: .critical
         )
-        XCTAssertEqual(brain.tick(world: afterDrop, now: t(1.6)), .warnCriticalBattery(anchor: .batteryIcon))
+        XCTAssertEqual(
+            brain.notifyUserInteraction(.throwSettled(position: CGPoint(x: 320, y: 100)), world: afterDrop, now: t(1.6)),
+            .warnCriticalBattery(anchor: .batteryIcon)
+        )
+        XCTAssertFalse(brain.isThrown)
     }
 
     func testPriorityTierOrderingExhaustive() {
@@ -345,21 +355,27 @@ final class BrainTests: XCTestCase {
         XCTAssertEqual(breakBrain.tick(world: WorldState(continuousActiveSeconds: 8200), now: t(2705)), .suggestBreak)
     }
 
-    func testLateNightBoostsSleepinessTriggersMoodAndFasterAutonomousNap() {
+    func testLateNightBoostsSleepinessTriggersMoodAndRespectsActiveGuard() {
         let brain = makeBrain()
-        let nightWorld = WorldState(idleSeconds: 60, currentHour: 2)
+        let activeNightWorld = WorldState(idleSeconds: 60, currentHour: 2)
 
-        // Initial night mood trigger (~3.5s)
-        XCTAssertEqual(brain.tick(world: nightWorld, now: t(0)), .sleepyNightMood)
+        // Initial night mood trigger (3.2s hold)
+        XCTAssertEqual(brain.tick(world: activeNightWorld, now: t(0)), .sleepyNightMood)
+        XCTAssertEqual(brain.tick(world: activeNightWorld, now: t(3.1)), .sleepyNightMood)
 
-        // Cooldown suppresses immediate repeat of sleepyNightMood
-        _ = brain.tick(world: nightWorld, now: t(10))
-        XCTAssertNotEqual(brain.tick(world: nightWorld, now: t(20)), .sleepyNightMood)
+        // Cooldown (1200s) suppresses immediate repeat of sleepyNightMood
+        XCTAssertNotEqual(brain.tick(world: activeNightWorld, now: t(3.5)), .sleepyNightMood)
 
-        // Over time during late night, sleepiness rises and triggers autonomous nap even with idleSeconds < 300
+        // While user is active (idleSeconds < 120), NEVER naps even late at night
+        for step in stride(from: 30.0, through: 300.0, by: 15.0) {
+            XCTAssertNotEqual(brain.tick(world: activeNightWorld, now: t(step)), .nap)
+        }
+
+        // Once user is idle >= 120s at late night, elevated sleepiness allows autonomous nap
+        let idleNightWorld = WorldState(idleSeconds: 150, currentHour: 2)
         var sawAutonomousNap = false
-        for step in stride(from: 30.0, through: 360.0, by: 15.0) {
-            if brain.tick(world: nightWorld, now: t(step)) == .nap {
+        for step in stride(from: 315.0, through: 540.0, by: 10.0) {
+            if brain.tick(world: idleNightWorld, now: t(step)) == .nap {
                 sawAutonomousNap = true
                 break
             }
@@ -367,8 +383,9 @@ final class BrainTests: XCTestCase {
         XCTAssertGreaterThan(brain.drives.sleepiness, 0.55)
         XCTAssertTrue(sawAutonomousNap)
 
-        // After 15 min (900s), sleepyNightMood can appear again
-        XCTAssertEqual(brain.tick(world: nightWorld, now: t(910)), .sleepyNightMood)
+        // Still on 1200s cooldown at t(910), then ready again after 20 min (1200s)
+        XCTAssertNotEqual(brain.tick(world: activeNightWorld, now: t(910)), .sleepyNightMood)
+        XCTAssertEqual(brain.tick(world: activeNightWorld, now: t(1205)), .sleepyNightMood)
     }
 
     // MARK: - Signature macOS Native Superpowers (S21 - S29)
@@ -460,14 +477,14 @@ final class BrainTests: XCTestCase {
             .photobombPose
         )
 
-        // S29: Caps Lock yelling (>= 3s) with 60s cooldown
+        // S29: Caps Lock yelling (>= 1.5s) with 30s cooldown
         let capsBrain = makeBrain()
         XCTAssertNotEqual(
-            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 2.9), now: t(0)),
+            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.4), now: t(0)),
             .reactCapsLockYelling
         )
         XCTAssertEqual(
-            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 3.0), now: t(1)),
+            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.5), now: t(1)),
             .reactCapsLockYelling
         )
         XCTAssertNotEqual(
@@ -475,7 +492,7 @@ final class BrainTests: XCTestCase {
             .reactCapsLockYelling
         )
         XCTAssertEqual(
-            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 65.0), now: t(62)),
+            capsBrain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 35.0), now: t(32)),
             .reactCapsLockYelling
         )
     }
@@ -508,18 +525,19 @@ final class BrainTests: XCTestCase {
         )
     }
 
-    func testAutonomousWalkClampingAndWindowPerchVariety() {
+    func testAutonomousWalkPlayableFrameClampingAndFrontmostWindowPerchOnly() {
         let screen = ScreenGeometry(
             frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
-            visibleFrame: CGRect(x: 100, y: 60, width: 1000, height: 700)
+            visibleFrame: CGRect(x: 100, y: 60, width: 1000, height: 700),
+            playableFrame: CGRect(x: 140, y: 80, width: 920, height: 660)
         )
-        let window1 = WindowInfo(
+        let frontmostWindow = WindowInfo(
             windowID: 101,
             ownerName: "Editor",
-            appKitFrame: CGRect(x: 150, y: 120, width: 420, height: 380),
+            appKitFrame: CGRect(x: 160, y: 120, width: 420, height: 380),
             isFrontmost: true
         )
-        let window2 = WindowInfo(
+        let backgroundWindow = WindowInfo(
             windowID: 102,
             ownerName: "Browser",
             appKitFrame: CGRect(x: 620, y: 150, width: 420, height: 380),
@@ -531,17 +549,17 @@ final class BrainTests: XCTestCase {
             seed: 99
         )
 
-        let world = WorldState(screen: screen, windows: [window1, window2])
+        let world = WorldState(screen: screen, windows: [frontmostWindow, backgroundWindow])
         var perchedIDs: Set<UInt32> = []
-        var walkCount = 0
+        var traversalCount = 0
 
-        for sec in stride(from: 0.0, through: 120.0, by: 2.0) {
+        for sec in stride(from: 0.0, through: 160.0, by: 2.0) {
             let intent = brain.tick(world: world, now: t(sec))
             switch intent {
-            case .walkTo(let x):
-                walkCount += 1
-                XCTAssertGreaterThanOrEqual(x, screen.visibleFrame.minX)
-                XCTAssertLessThanOrEqual(x, screen.visibleFrame.maxX)
+            case .walkTo(let x), .strollTo(let x), .sprintTo(let x):
+                traversalCount += 1
+                XCTAssertGreaterThanOrEqual(x, screen.playableFrame.minX)
+                XCTAssertLessThanOrEqual(x, screen.playableFrame.maxX)
             case .perchOnWindow(let win):
                 perchedIDs.insert(win.windowID)
             default:
@@ -549,8 +567,8 @@ final class BrainTests: XCTestCase {
             }
         }
 
-        XCTAssertGreaterThan(walkCount, 0)
-        XCTAssertEqual(perchedIDs, Set([101, 102]), "Should rotate across multiple available windows instead of sticking to one")
+        XCTAssertGreaterThan(traversalCount, 0)
+        XCTAssertEqual(perchedIDs, Set([101]), "Should ONLY perch on frontmost non-maximized window, never background windows")
     }
 
     func testVanishedWindowInvalidatesPerchImmediately() {
@@ -625,7 +643,7 @@ final class BrainTests: XCTestCase {
             let sIntent = sleepyBrain.tick(world: environment, now: t(step))
 
             switch eIntent {
-            case .perchOnWindow, .peekFromNotch, .walkTo:
+            case .perchOnWindow, .peekFromNotch, .walkTo, .strollTo, .sprintTo, .playfulEmote:
                 explorerActiveCount += 1
             default:
                 break
@@ -690,5 +708,222 @@ final class BrainTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(value, 0.0)
             XCTAssertLessThanOrEqual(value, 1.0)
         }
+    }
+
+    // MARK: - v2 Regression & Behavioral Tests
+
+    func testNeverNapsAt3AMWhileUserActiveStillNapsAt300s() {
+        let brain = makeBrain(
+            weights: PersonalityWeights(energyDecayRate: 1.5, curiosityBias: 0.5, playfulnessBias: 0.5, napBias: 2.5),
+            drives: BrainDrives(energy: 0.25, curiosity: 0.3, playfulness: 0.2, focusRespect: 0.2, sleepiness: 0.95),
+            seed: 17
+        )
+
+        // At 3 AM with active user (idleSeconds < 120), sleepyNightMood may fire once for 3.2s,
+        // but .nap MUST NEVER be returned across any number of ticks.
+        for step in stride(from: 0.0, through: 240.0, by: 4.0) {
+            let active3AM = WorldState(idleSeconds: step.truncatingRemainder(dividingBy: 110.0), currentHour: 3)
+            let intent = brain.tick(world: active3AM, now: t(step))
+            XCTAssertNotEqual(intent, .nap, "Companion must NEVER nap while user is active (idleSeconds < 120) even at 3 AM")
+        }
+
+        // At idleSeconds >= 300 (even during afternoon), Tier 4 .nap triggers immediately.
+        let afkDay = WorldState(idleSeconds: 300.0, currentHour: 14)
+        XCTAssertEqual(brain.tick(world: afkDay, now: t(300)), .nap)
+    }
+
+    func testSuitablePerchRejectsBackgroundAndMaximizedWindowsAcceptsFrontmostNonMaximized() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1440, height: 805),
+            playableFrame: CGRect(x: 0, y: 70, width: 1440, height: 805)
+        )
+
+        // Case 1: Only a background window exists (even if ideally sized) -> never perches
+        let bgOnly = WindowInfo(
+            windowID: 1,
+            ownerName: "BackgroundApp",
+            appKitFrame: CGRect(x: 200, y: 160, width: 500, height: 350),
+            isFrontmost: false
+        )
+        let bgBrain = makeBrain(
+            weights: PersonalityWeights(curiosityBias: 2.8, playfulnessBias: 0.5, napBias: 0.1),
+            drives: BrainDrives(energy: 0.9, curiosity: 0.95, playfulness: 0.4, focusRespect: 0.1, sleepiness: 0.05),
+            seed: 11
+        )
+        for sec in stride(from: 0.0, through: 80.0, by: 3.0) {
+            if case .perchOnWindow = bgBrain.tick(world: WorldState(screen: screen, windows: [bgOnly]), now: t(sec)) {
+                XCTFail("Must never perch on a background window")
+            }
+        }
+
+        // Case 2: Maximized frontmost window (maxY > playableFrame.maxY - 56 = 819) -> rejected
+        let maximizedFrontmost = WindowInfo(
+            windowID: 2,
+            ownerName: "Safari",
+            appKitFrame: CGRect(x: 0, y: 70, width: 1440, height: 805), // maxY = 875 > 819
+            isFrontmost: true
+        )
+        for sec in stride(from: 90.0, through: 170.0, by: 3.0) {
+            if case .perchOnWindow = bgBrain.tick(
+                world: WorldState(screen: screen, windows: [maximizedFrontmost, bgOnly]),
+                now: t(sec)
+            ) {
+                XCTFail("Must never perch on maximized frontmost window or fall back to background window")
+            }
+        }
+
+        // Case 3: Non-maximized frontmost window (maxY = 600 <= 819, width >= 260, height >= 140) -> accepted
+        let validFrontmost = WindowInfo(
+            windowID: 3,
+            ownerName: "Notes",
+            appKitFrame: CGRect(x: 250, y: 200, width: 500, height: 400), // maxY = 600
+            isFrontmost: true
+        )
+        var perchedValid = false
+        var perchAt: TimeInterval = 0
+        for sec in stride(from: 180.0, through: 300.0, by: 3.0) {
+            if case .perchOnWindow(let win) = bgBrain.tick(
+                world: WorldState(screen: screen, windows: [validFrontmost, bgOnly]),
+                now: t(sec)
+            ) {
+                XCTAssertEqual(win.windowID, 3)
+                perchedValid = true
+                perchAt = sec
+                break
+            }
+        }
+        XCTAssertTrue(perchedValid, "Should perch on frontmost non-maximized window")
+
+        // Maximizing that window mid-dwell immediately invalidates the perch
+        let nowMaximized = WindowInfo(
+            windowID: 3,
+            ownerName: "Notes",
+            appKitFrame: CGRect(x: 0, y: 70, width: 1440, height: 780), // maxY = 850 > 819
+            isFrontmost: true
+        )
+        let afterMaximize = bgBrain.tick(world: WorldState(screen: screen, windows: [nowMaximized]), now: t(perchAt + 0.5))
+        if case .perchOnWindow = afterMaximize {
+            XCTFail("Expected perch to be invalidated immediately when frontmost window becomes maximized")
+        }
+    }
+
+    func testDragThrownAndThrowSettledZeroDelayContinuation() {
+        let brain = makeBrain(seed: 55)
+        let world = WorldState()
+
+        // Drag start -> .dangling
+        XCTAssertEqual(brain.notifyUserInteraction(.userDragStarted, world: world, now: t(0)), .dangling)
+        XCTAssertTrue(brain.isDragging)
+        XCTAssertFalse(brain.isThrown)
+
+        // Drag end -> .thrown
+        XCTAssertEqual(
+            brain.notifyUserInteraction(.userDragEnded(position: CGPoint(x: 400, y: 300)), world: world, now: t(1)),
+            .thrown
+        )
+        XCTAssertFalse(brain.isDragging)
+        XCTAssertTrue(brain.isThrown)
+        XCTAssertEqual(brain.tick(world: world, now: t(1.5)), .thrown)
+
+        // throwSettled -> immediately yields non-.thrown, non-.dangling continuation intent with zero delay
+        let continuation = brain.notifyUserInteraction(
+            .throwSettled(position: CGPoint(x: 520, y: 70)),
+            world: world,
+            now: t(1.8)
+        )
+        XCTAssertNotNil(continuation)
+        XCTAssertNotEqual(continuation, .thrown)
+        XCTAssertNotEqual(continuation, .dangling)
+        XCTAssertFalse(brain.isThrown)
+
+        // Safety timeout: if throwSettled never arrives within 4.0s, isThrown clears automatically
+        _ = brain.notifyUserInteraction(.userDragStarted, world: world, now: t(10))
+        XCTAssertEqual(brain.notifyUserInteraction(.userDragEnded(position: CGPoint(x: 400, y: 300)), world: world, now: t(11)), .thrown)
+        XCTAssertEqual(brain.tick(world: world, now: t(14.9)), .thrown)
+        let afterTimeout = brain.tick(world: world, now: t(15.0))
+        XCTAssertNotEqual(afterTimeout, .thrown)
+        XCTAssertFalse(brain.isThrown)
+    }
+
+    func testCapsLockResponsiveAt1_5SecondsWith30sCooldown() {
+        let brain = makeBrain()
+
+        XCTAssertNotEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.49), now: t(0)),
+            .reactCapsLockYelling
+        )
+        XCTAssertEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 1.5), now: t(1)),
+            .reactCapsLockYelling
+        )
+        // Holds for 3.2s
+        XCTAssertEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 4.0), now: t(4.1)),
+            .reactCapsLockYelling
+        )
+        // Expires after 3.2s and stays suppressed during 30s cooldown
+        XCTAssertNotEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 10.0), now: t(4.3)),
+            .reactCapsLockYelling
+        )
+        XCTAssertNotEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 25.0), now: t(30.9)),
+            .reactCapsLockYelling
+        )
+        // Ready again after 30s cooldown
+        XCTAssertEqual(
+            brain.tick(world: WorldState(isCapsLockOn: true, capsLockTypingSeconds: 32.0), now: t(31.1)),
+            .reactCapsLockYelling
+        )
+    }
+
+    func testSoftmaxAutonomousVarietyProducesDiverseLivelyIntents() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1440, height: 805),
+            playableFrame: CGRect(x: 40, y: 70, width: 1360, height: 780),
+            notchRect: CGRect(x: 615, y: 868, width: 210, height: 32)
+        )
+        let frontmostWindow = WindowInfo(
+            windowID: 77,
+            ownerName: "Xcode",
+            appKitFrame: CGRect(x: 200, y: 150, width: 700, height: 480),
+            isFrontmost: true
+        )
+        let world = WorldState(screen: screen, windows: [frontmostWindow])
+
+        let brain = makeBrain(
+            weights: PersonalityWeights(energyDecayRate: 0.8, curiosityBias: 1.2, playfulnessBias: 1.2, napBias: 0.4),
+            drives: BrainDrives(energy: 0.85, curiosity: 0.70, playfulness: 0.75, focusRespect: 0.2, sleepiness: 0.1),
+            seed: 2026
+        )
+
+        var observedCategories: Set<BehaviorCategory> = []
+        var idleCount = 0
+        var totalTicks = 0
+
+        for sec in stride(from: 0.0, through: 360.0, by: 5.0) {
+            totalTicks += 1
+            let intent = brain.tick(world: world, now: t(sec))
+            observedCategories.insert(intent.behaviorCategory)
+            if case .idleSit = intent {
+                idleCount += 1
+            }
+            switch intent {
+            case .strollTo(let x), .sprintTo(let x), .walkTo(let x):
+                XCTAssertGreaterThanOrEqual(x, screen.playableFrame.minX)
+                XCTAssertLessThanOrEqual(x, screen.playableFrame.maxX)
+            default:
+                break
+            }
+        }
+
+        XCTAssertGreaterThanOrEqual(
+            observedCategories.count,
+            4,
+            "Softmax sampling should produce at least 4 distinct lively intent categories; got \(observedCategories)"
+        )
+        XCTAssertLessThan(idleCount, totalTicks / 3, "Companion should not sit idle excessively")
     }
 }

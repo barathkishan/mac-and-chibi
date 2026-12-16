@@ -162,6 +162,10 @@ public struct BrainDrives: Sendable, Equatable {
 
             case .userDragEnded:
                 curiosity = Self.clamped(curiosity + 0.05 * min(curiosityBias, 1.5))
+
+            case .throwSettled:
+                playfulness = Self.clamped(playfulness + 0.10 * min(playfulnessBias, 1.5))
+                curiosity = Self.clamped(curiosity + 0.05 * min(curiosityBias, 1.5))
             }
         }
     }

@@ -17,9 +17,47 @@ public final class MacPerceptionEngine {
     private let systemEventsSensor = SystemEventsSensor()
     private let rhythmSensor = RhythmSensor()
 
+    private final class CleanupState: @unchecked Sendable {
+        private let lock = NSLock()
+        var tickTimer: Timer?
+        var screenParametersObserver: NSObjectProtocol?
+
+        func setTickTimer(_ timer: Timer?) {
+            lock.lock()
+            let old = tickTimer
+            tickTimer = timer
+            lock.unlock()
+            old?.invalidate()
+        }
+
+        func setScreenParametersObserver(_ observer: NSObjectProtocol?) {
+            lock.lock()
+            let old = screenParametersObserver
+            screenParametersObserver = observer
+            lock.unlock()
+            if let old {
+                NotificationCenter.default.removeObserver(old)
+            }
+        }
+
+        func invalidateAll() {
+            lock.lock()
+            let timer = tickTimer
+            let observer = screenParametersObserver
+            tickTimer = nil
+            screenParametersObserver = nil
+            lock.unlock()
+
+            timer?.invalidate()
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+    }
+
     private var isRunning = false
-    private var tickTimer: Timer?
     private var pendingEvents: [MacEvent] = []
+    private let cleanupState = CleanupState()
 
     public init() {
         self.currentState = WorldState()
@@ -27,7 +65,7 @@ public final class MacPerceptionEngine {
     }
 
     deinit {
-        tickTimer?.invalidate()
+        cleanupState.invalidateAll()
     }
 
     public func start() {
@@ -41,6 +79,17 @@ public final class MacPerceptionEngine {
         systemEventsSensor.start()
         rhythmSensor.start()
 
+        let screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.emitTick()
+            }
+        }
+        cleanupState.setScreenParametersObserver(screenObserver)
+
         emitTick()
 
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -49,15 +98,14 @@ public final class MacPerceptionEngine {
             }
         }
         RunLoop.main.add(timer, forMode: .common)
-        tickTimer = timer
+        cleanupState.setTickTimer(timer)
     }
 
     public func stop() {
         guard isRunning else { return }
         isRunning = false
 
-        tickTimer?.invalidate()
-        tickTimer = nil
+        cleanupState.invalidateAll()
 
         powerSensor.stop()
         performanceSensor.stop()

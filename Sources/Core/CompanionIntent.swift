@@ -11,6 +11,10 @@ public enum MenuBarAnchor: Sendable, Equatable {
 public enum CompanionIntent: Sendable, Equatable {
     case idleSit
     case walkTo(x: CGFloat)
+    case strollTo(x: CGFloat)
+    case sprintTo(x: CGFloat)
+    case playfulEmote
+    case thrown
     case perchOnWindow(WindowInfo)
     case nap
     case wakeStartled

@@ -58,70 +58,118 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
     public func presentation(for intent: CompanionIntent) -> IntentPresentation {
         switch intent {
         case .idleSit:
-            return IntentPresentation(primarySprite: .idle_sit)
-        case .walkTo:
+            return IntentPresentation(
+                primarySprite: .idle_stand,
+                frames: [.idle_stand, .idle_stand, .idle_stand, .idle_stand, .idle_blink],
+                frameInterval: 0.7
+            )
+        case .walkTo, .strollTo:
             return IntentPresentation(
                 primarySprite: .walk_1,
-                alternateSprite: .walk_2,
-                frameInterval: 0.18
+                frames: [.walk_1, .walk_a, .walk_2, .walk_b],
+                frameInterval: 0.18,
+                speedCoupledFrames: true
+            )
+        case .sprintTo, .fleeOffscreen:
+            return IntentPresentation(
+                primarySprite: .run_0,
+                frames: [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5],
+                frameInterval: 0.09,
+                particle: .dustPuff,
+                speedCoupledFrames: true
+            )
+        case .playfulEmote:
+            return IntentPresentation(
+                primarySprite: .idle_hat_adjust,
+                frames: [.idle_hat_adjust, .idle_shadow_punch, .idle_stand],
+                frameInterval: 0.42,
+                bubbleKey: "playfulEmote"
+            )
+        case .thrown:
+            return IntentPresentation(
+                primarySprite: .air_tumble,
+                frames: [.air_tumble],
+                particle: .impactBurst
             )
         case .perchOnWindow:
             return IntentPresentation(
                 primarySprite: .perch_sit,
+                frames: [.perch_sit],
                 usesRubberArm: true
             )
         case .nap:
             return IntentPresentation(
                 primarySprite: .nap,
+                frames: [.nap],
                 particle: .zzz
             )
         case .wakeStartled:
-            return IntentPresentation(primarySprite: .shocked_loud)
-        case .fleeOffscreen:
             return IntentPresentation(
-                primarySprite: .walk_2,
-                alternateSprite: .walk_1,
-                frameInterval: 0.10
+                primarySprite: .shocked_loud,
+                frames: [.shocked_loud, .jump_up],
+                frameInterval: 0.24,
+                loopAnimation: false
             )
         case .peekBackIn:
-            return IntentPresentation(primarySprite: .peek_notch)
+            return IntentPresentation(
+                primarySprite: .notch_down_0,
+                frames: [.notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3],
+                frameInterval: 0.55,
+                isUpsideDownNotch: true
+            )
         case .stealthHide:
-            return IntentPresentation(primarySprite: .idle_sit)
+            return IntentPresentation(
+                primarySprite: .idle_sit,
+                frames: [.idle_sit]
+            )
         case .quietRespect:
-            return IntentPresentation(primarySprite: .idle_sit)
+            return IntentPresentation(
+                primarySprite: .idle_sit,
+                frames: [.idle_sit]
+            )
         case .warnLowBattery:
             return IntentPresentation(
                 primarySprite: .hang_tired,
+                frames: [.hang_tired],
                 bubbleKey: "warnLowBattery",
                 usesRubberArm: true
             )
         case .warnCriticalBattery:
             return IntentPresentation(
                 primarySprite: .hang_tired,
-                alternateSprite: .shocked_loud,
+                frames: [.hang_tired, .shocked_loud],
+                frameInterval: 0.32,
                 bubbleKey: "warnCriticalBattery",
                 usesRubberArm: true
             )
         case .relievedPowerConnected:
             return IntentPresentation(
                 primarySprite: .catch_happy,
+                frames: [.jump_up, .catch_happy],
+                frameInterval: 0.28,
                 particle: .sparkles,
-                bubbleKey: "relievedPowerConnected"
+                bubbleKey: "relievedPowerConnected",
+                loopAnimation: false
             )
         case .celebrateFullEnergy:
             return IntentPresentation(
                 primarySprite: .full_belly,
+                frames: [.full_belly, .catch_happy],
+                frameInterval: 0.45,
+                particle: .sparkles,
                 bubbleKey: "celebrateFullEnergy"
             )
         case .highLoadExertion:
             return IntentPresentation(
                 primarySprite: .gear2,
+                frames: [.gear2],
                 particle: .steam,
                 bubbleKey: "highLoadExertion"
             )
         case .overheated:
             return IntentPresentation(
                 primarySprite: .hot_fan,
+                frames: [.hot_fan],
                 particle: .sweat,
                 bubbleKey: "overheated"
             )
@@ -129,135 +177,193 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
             if rareHype {
                 return IntentPresentation(
                     primarySprite: .gear5_hype,
+                    frames: [.gear5_hype, .jump_up],
+                    frameInterval: 0.35,
                     particle: .clouds,
                     bubbleKey: "celebrateMilestoneRare"
                 )
             } else {
                 return IntentPresentation(
                     primarySprite: .catch_happy,
+                    frames: [.jump_crouch, .jump_up, .catch_happy],
+                    frameInterval: 0.22,
                     particle: .sparkles,
-                    bubbleKey: "celebrateMilestone"
+                    bubbleKey: "celebrateMilestone",
+                    loopAnimation: false
                 )
             }
         case .networkLost:
             return IntentPresentation(
                 primarySprite: .hang_tired,
+                frames: [.hang_tired],
                 particle: .questionMark,
                 bubbleKey: "networkLost",
                 usesRubberArm: true
             )
         case .audioDeviceConnected:
             return IntentPresentation(
-                primarySprite: .idle_sit,
+                primarySprite: .idle_stand,
+                frames: [.idle_stand, .idle_hat_adjust],
+                frameInterval: 0.40,
                 particle: .musicNotes,
                 bubbleKey: "audioDeviceConnected"
             )
         case .externalDeviceMounted:
             return IntentPresentation(
                 primarySprite: .peek_notch,
+                frames: [.peek_notch, .idle_stand],
+                frameInterval: 0.38,
                 particle: .sparkles,
                 bubbleKey: "externalDeviceMounted"
             )
         case .vibeToMusic:
             return IntentPresentation(
-                primarySprite: .idle_sit,
-                alternateSprite: .walk_1,
+                primarySprite: .idle_stand,
+                frames: [.idle_stand, .idle_hat_adjust, .walk_1, .idle_shadow_punch],
                 frameInterval: 0.35,
                 particle: .musicNotes
             )
         case .newDownloadArrived:
             return IntentPresentation(
                 primarySprite: .catch_happy,
+                frames: [.jump_up, .catch_happy],
+                frameInterval: 0.28,
                 particle: .sparkles,
-                bubbleKey: "newDownloadArrived"
+                bubbleKey: "newDownloadArrived",
+                loopAnimation: false
             )
         case .celebrateCleanup:
             return IntentPresentation(
                 primarySprite: .gomu_grab,
+                frames: [.tease_windup, .gomu_grab, .catch_happy],
+                frameInterval: 0.22,
                 particle: .sparkles,
                 bubbleKey: "celebrateCleanup",
-                usesRubberArm: true
+                usesRubberArm: true,
+                loopAnimation: false
             )
         case .suggestBreak:
             return IntentPresentation(
                 primarySprite: .stretch_yawn,
+                frames: [.stretch_yawn, .idle_stand],
+                frameInterval: 0.55,
                 bubbleKey: "suggestBreak"
             )
         case .sleepyNightMood:
             return IntentPresentation(
                 primarySprite: .stretch_yawn,
-                alternateSprite: .nap,
-                particle: .zzz,
+                frames: [.stretch_yawn],
                 bubbleKey: "sleepyNightMood"
             )
         case .peekFromNotch:
-            return IntentPresentation(primarySprite: .peek_notch)
+            return IntentPresentation(
+                primarySprite: .notch_down_0,
+                frames: [.notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3],
+                frameInterval: 0.55,
+                bubbleKey: "peekFromNotch",
+                isUpsideDownNotch: true
+            )
         case .remoteClipboardCaught:
             return IntentPresentation(
-                primarySprite: .catch_happy,
+                primarySprite: .phone_look_up,
+                frames: [.phone_look_up, .phone_leap_catch, .phone_victory],
+                frameInterval: 0.42,
                 particle: .sparkles,
-                bubbleKey: "remoteClipboardCaught"
+                bubbleKey: "remoteClipboardCaught",
+                loopAnimation: false,
+                triggersIncomingParcelArc: true
             )
         case .perchOnSearchBar:
             return IntentPresentation(
                 primarySprite: .perch_sit,
+                frames: [.perch_sit],
                 usesRubberArm: true
             )
         case .reactVolumeLoud:
             return IntentPresentation(
                 primarySprite: .shocked_loud,
+                frames: [.shocked_loud],
+                particle: .impactBurst,
                 bubbleKey: "reactVolumeLoud"
             )
         case .reactVolumeMuted:
             return IntentPresentation(
-                primarySprite: .idle_sit,
+                primarySprite: .idle_stand,
+                frames: [.idle_stand, .idle_blink],
+                frameInterval: 0.65,
                 bubbleKey: "reactVolumeMuted"
             )
         case .reactThemeFlash(let isLight):
             return IntentPresentation(
                 primarySprite: .shocked_loud,
-                bubbleKey: isLight ? "reactThemeFlashLight" : "reactThemeFlashDark"
+                frames: [.shocked_loud, .idle_blink],
+                frameInterval: 0.32,
+                bubbleKey: isLight ? "reactThemeFlashLight" : "reactThemeFlashDark",
+                loopAnimation: false
             )
         case .reactAppCrashed:
             return IntentPresentation(
                 primarySprite: .shocked_loud,
+                frames: [.shocked_loud, .wall_bonk],
+                frameInterval: 0.28,
+                particle: .impactBurst,
                 bubbleKey: "reactAppCrashed"
             )
         case .greetWakeUp(let isEarlyMorning):
             return IntentPresentation(
                 primarySprite: .stretch_yawn,
-                bubbleKey: isEarlyMorning ? "greetWakeUpEarly" : "greetWakeUpDay"
+                frames: [.stretch_yawn, .idle_hat_adjust],
+                frameInterval: 0.50,
+                bubbleKey: isEarlyMorning ? "greetWakeUpEarly" : "greetWakeUpDay",
+                loopAnimation: false
             )
         case .photobombPose:
             return IntentPresentation(
-                primarySprite: .idle_sit,
+                primarySprite: .idle_hat_adjust,
+                frames: [.idle_hat_adjust, .catch_happy],
+                frameInterval: 0.45,
                 particle: .sparkles,
                 bubbleKey: "photobombPose"
             )
         case .reactCapsLockYelling:
             return IntentPresentation(
                 primarySprite: .shocked_loud,
+                frames: [.shocked_loud],
+                particle: .impactBurst,
                 bubbleKey: "reactCapsLockYelling"
             )
         case .teaseCursor:
             return IntentPresentation(
-                primarySprite: .gomu_grab,
-                usesRubberArm: true
+                primarySprite: .tease_windup,
+                frames: [.tease_windup, .gomu_grab],
+                frameInterval: 0.18,
+                particle: .boopPop,
+                usesRubberArm: true,
+                loopAnimation: false
             )
         case .clipboardCaught:
             return IntentPresentation(
                 primarySprite: .catch_happy,
+                frames: [.jump_up, .catch_happy],
+                frameInterval: 0.24,
                 particle: .sparkles,
-                bubbleKey: "clipboardCaught"
+                bubbleKey: "clipboardCaught",
+                loopAnimation: false
             )
         case .doubleClickReact:
             return IntentPresentation(
                 primarySprite: .catch_happy,
+                frames: [.jump_crouch, .jump_up, .catch_happy],
+                frameInterval: 0.18,
                 particle: .sparkles,
-                bubbleKey: "doubleClick"
+                bubbleKey: "doubleClick",
+                loopAnimation: false
             )
         case .dangling:
-            return IntentPresentation(primarySprite: .drag_dangle)
+            return IntentPresentation(
+                primarySprite: .drag_dangle,
+                frames: [.drag_dangle]
+            )
         }
     }
 

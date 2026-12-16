@@ -1,14 +1,19 @@
 import AppKit
 
 /// Tightly sized, borderless non-activating panel hosting the companion sprite.
-/// Only covers `characterSize + 16pt` around the character so desktop & app clicks
+/// Only covers `characterSize + padding` around the character so desktop & app clicks
 /// outside the sprite pass straight through without interference.
 @MainActor
 public final class PetWindow: NSPanel {
-    public static let spritePadding: CGFloat = 16
+    public static let spritePadding: CGFloat = 36
+
+    /// Dynamic padding sized to accommodate squash/stretch and mid-air tumble rotation without clipping.
+    public static func padding(for characterSize: CGFloat) -> CGFloat {
+        max(spritePadding, round(characterSize * 0.45))
+    }
 
     public init(contentView: NSView, initialSize: CGFloat = 68) {
-        let side = initialSize + Self.spritePadding
+        let side = initialSize + Self.padding(for: initialSize)
         let initialRect = NSRect(x: 200, y: 100, width: side, height: side)
         super.init(
             contentRect: initialRect,
@@ -40,8 +45,9 @@ public final class PetWindow: NSPanel {
         opacity: CGFloat,
         isHidden: Bool
     ) {
-        let side = round(characterSize + Self.spritePadding)
-        let halfPadding = Self.spritePadding * 0.5
+        let padding = Self.padding(for: characterSize)
+        let side = round(characterSize + padding)
+        let halfPadding = padding * 0.5
         let targetFrame = NSRect(
             x: round(bottomCenter.x - side * 0.5),
             y: round(bottomCenter.y - halfPadding),

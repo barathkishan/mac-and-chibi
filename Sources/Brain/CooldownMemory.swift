@@ -7,6 +7,10 @@ import MacAndChibiCore
 public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case idleSit
     case walkTo
+    case strollTo
+    case sprintTo
+    case playfulEmote
+    case thrown
     case perchOnWindow
     case nap
     case wakeStartled
@@ -51,6 +55,10 @@ public extension CompanionIntent {
         switch self {
         case .idleSit: return .idleSit
         case .walkTo: return .walkTo
+        case .strollTo: return .strollTo
+        case .sprintTo: return .sprintTo
+        case .playfulEmote: return .playfulEmote
+        case .thrown: return .thrown
         case .perchOnWindow: return .perchOnWindow
         case .nap: return .nap
         case .wakeStartled: return .wakeStartled

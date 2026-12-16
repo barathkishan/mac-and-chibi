@@ -62,9 +62,9 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(decoded["celebrateMilestoneRare"], ["Shishishi!! Gear 5!"])
     }
 
-    func testLuffyCharacterPackResolvesAll16SpritePaths() throws {
+    func testLuffyCharacterPackResolvesAll40SpritePaths() throws {
         let pack = LuffyCharacterPack()
-        XCTAssertEqual(CharacterSpriteID.allCases.count, 16)
+        XCTAssertEqual(CharacterSpriteID.allCases.count, 40)
 
         for sprite in CharacterSpriteID.allCases {
             let url = try XCTUnwrap(pack.spriteURL(for: sprite), "Missing URL for sprite \(sprite.rawValue)")
@@ -176,6 +176,10 @@ final class CharacterPackTests: XCTestCase {
         let allIntents: [CompanionIntent] = [
             .idleSit,
             .walkTo(x: 240),
+            .strollTo(x: 320),
+            .sprintTo(x: 640),
+            .playfulEmote,
+            .thrown,
             .perchOnWindow(dummyWindow),
             .nap,
             .wakeStartled,
@@ -220,6 +224,10 @@ final class CharacterPackTests: XCTestCase {
         for intent in allIntents {
             let presentation = pack.presentation(for: intent)
             XCTAssertNotNil(pack.spriteURL(for: presentation.primarySprite))
+            XCTAssertFalse(presentation.frames.isEmpty)
+            for frame in presentation.frames {
+                XCTAssertNotNil(pack.spriteURL(for: frame))
+            }
             if let alt = presentation.alternateSprite {
                 XCTAssertNotNil(pack.spriteURL(for: alt))
             }
@@ -230,11 +238,54 @@ final class CharacterPackTests: XCTestCase {
             }
         }
 
+        // Verify v2 multi-frame presentations, flags, and particles
+        let idle = pack.presentation(for: .idleSit)
+        XCTAssertEqual(idle.frames, [.idle_stand, .idle_stand, .idle_stand, .idle_stand, .idle_blink])
+        XCTAssertEqual(idle.frameInterval, 0.7)
+
+        let stroll = pack.presentation(for: .strollTo(x: 320))
+        XCTAssertEqual(stroll.frames, [.walk_1, .walk_a, .walk_2, .walk_b])
+        XCTAssertTrue(stroll.speedCoupledFrames)
+
+        let sprint = pack.presentation(for: .sprintTo(x: 640))
+        XCTAssertEqual(sprint.frames, [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5])
+        XCTAssertTrue(sprint.speedCoupledFrames)
+        XCTAssertEqual(sprint.particle, .dustPuff)
+
+        let emote = pack.presentation(for: .playfulEmote)
+        XCTAssertEqual(emote.frames, [.idle_hat_adjust, .idle_shadow_punch, .idle_stand])
+        XCTAssertEqual(emote.frameInterval, 0.42)
+
+        let thrown = pack.presentation(for: .thrown)
+        XCTAssertEqual(thrown.frames, [.air_tumble])
+        XCTAssertEqual(thrown.particle, .impactBurst)
+
+        let notch = pack.presentation(for: .peekFromNotch)
+        XCTAssertEqual(notch.frames, [.notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3])
+        XCTAssertEqual(notch.frameInterval, 0.55)
+        XCTAssertTrue(notch.isUpsideDownNotch)
+
+        let remoteClipboard = pack.presentation(for: .remoteClipboardCaught)
+        XCTAssertEqual(remoteClipboard.frames, [.phone_look_up, .phone_leap_catch, .phone_victory])
+        XCTAssertEqual(remoteClipboard.frameInterval, 0.42)
+        XCTAssertFalse(remoteClipboard.loopAnimation)
+        XCTAssertEqual(remoteClipboard.particle, .sparkles)
+        XCTAssertEqual(remoteClipboard.bubbleKey, "remoteClipboardCaught")
+        XCTAssertTrue(remoteClipboard.triggersIncomingParcelArc)
+
+        let tease = pack.presentation(for: .teaseCursor(target: CGPoint(x: 120, y: 200)))
+        XCTAssertEqual(tease.frames, [.tease_windup, .gomu_grab])
+        XCTAssertEqual(tease.frameInterval, 0.18)
+        XCTAssertFalse(tease.loopAnimation)
+        XCTAssertTrue(tease.usesRubberArm)
+        XCTAssertEqual(tease.particle, .boopPop)
+
         // Verify Gear 2 + rare Gear 5 easter egg + key spatial/timing behaviors
         XCTAssertEqual(
             pack.presentation(for: .highLoadExertion),
             IntentPresentation(
                 primarySprite: .gear2,
+                frames: [.gear2],
                 particle: .steam,
                 bubbleKey: "highLoadExertion"
             )
@@ -243,14 +294,19 @@ final class CharacterPackTests: XCTestCase {
             pack.presentation(for: .celebrateMilestone(rareHype: false)),
             IntentPresentation(
                 primarySprite: .catch_happy,
+                frames: [.jump_crouch, .jump_up, .catch_happy],
+                frameInterval: 0.22,
                 particle: .sparkles,
-                bubbleKey: "celebrateMilestone"
+                bubbleKey: "celebrateMilestone",
+                loopAnimation: false
             )
         )
         XCTAssertEqual(
             pack.presentation(for: .celebrateMilestone(rareHype: true)),
             IntentPresentation(
                 primarySprite: .gear5_hype,
+                frames: [.gear5_hype, .jump_up],
+                frameInterval: 0.35,
                 particle: .clouds,
                 bubbleKey: "celebrateMilestoneRare"
             )
@@ -258,16 +314,18 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(
             pack.presentation(for: .fleeOffscreen),
             IntentPresentation(
-                primarySprite: .walk_2,
-                alternateSprite: .walk_1,
-                frameInterval: 0.10
+                primarySprite: .run_0,
+                frames: [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5],
+                frameInterval: 0.09,
+                particle: .dustPuff,
+                speedCoupledFrames: true
             )
         )
         XCTAssertEqual(
             pack.presentation(for: .vibeToMusic),
             IntentPresentation(
-                primarySprite: .idle_sit,
-                alternateSprite: .walk_1,
+                primarySprite: .idle_stand,
+                frames: [.idle_stand, .idle_hat_adjust, .walk_1, .idle_shadow_punch],
                 frameInterval: 0.35,
                 particle: .musicNotes
             )
@@ -276,9 +334,26 @@ final class CharacterPackTests: XCTestCase {
             pack.presentation(for: .warnCriticalBattery(anchor: .batteryIcon)),
             IntentPresentation(
                 primarySprite: .hang_tired,
-                alternateSprite: .shocked_loud,
+                frames: [.hang_tired, .shocked_loud],
+                frameInterval: 0.32,
                 bubbleKey: "warnCriticalBattery",
                 usesRubberArm: true
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .sleepyNightMood),
+            IntentPresentation(
+                primarySprite: .stretch_yawn,
+                frames: [.stretch_yawn],
+                bubbleKey: "sleepyNightMood"
+            )
+        )
+        XCTAssertEqual(
+            pack.presentation(for: .nap),
+            IntentPresentation(
+                primarySprite: .nap,
+                frames: [.nap],
+                particle: .zzz
             )
         )
         XCTAssertEqual(

@@ -5,25 +5,37 @@ import CoreGraphics
 public struct ScreenGeometry: Sendable, Equatable {
     public var frame: CGRect
     public var visibleFrame: CGRect
+    public var playableFrame: CGRect
     public var notchRect: CGRect?
     public var batteryAnchorX: CGFloat
     public var wifiAnchorX: CGFloat
     public var menuBarHeight: CGFloat
+    public var dockAutohide: Bool
+    public var dockOrientation: String
+    public var isMenuBarVisible: Bool
 
     public init(
         frame: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900),
         visibleFrame: CGRect = CGRect(x: 0, y: 70, width: 1440, height: 805),
+        playableFrame: CGRect? = nil,
         notchRect: CGRect? = nil,
         batteryAnchorX: CGFloat = 1332,
         wifiAnchorX: CGFloat = 1298,
-        menuBarHeight: CGFloat = 25
+        menuBarHeight: CGFloat = 25,
+        dockAutohide: Bool = false,
+        dockOrientation: String = "bottom",
+        isMenuBarVisible: Bool = true
     ) {
         self.frame = frame
         self.visibleFrame = visibleFrame
+        self.playableFrame = playableFrame ?? visibleFrame
         self.notchRect = notchRect
         self.batteryAnchorX = batteryAnchorX
         self.wifiAnchorX = wifiAnchorX
         self.menuBarHeight = menuBarHeight
+        self.dockAutohide = dockAutohide
+        self.dockOrientation = dockOrientation
+        self.isMenuBarVisible = isMenuBarVisible
     }
 }
 
@@ -98,6 +110,7 @@ public enum MacEvent: Sendable, Equatable {
     case userHoverLingered
     case userDragStarted
     case userDragEnded(position: CGPoint)
+    case throwSettled(position: CGPoint)
 }
 
 /// Immutable snapshot of the Mac environment at a single point in time.
@@ -125,6 +138,10 @@ public struct WorldState: Sendable, Equatable {
     public var searchBarFrame: CGRect?
     public var mouseLocation: CGPoint
     public var recentEvents: [MacEvent]
+
+    public var frontmostWindow: WindowInfo? {
+        windows.first(where: { $0.isFrontmost })
+    }
 
     public init(
         timestamp: Date = Date(),

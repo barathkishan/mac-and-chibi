@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import ServiceManagement
 import MacAndChibiCore
 
@@ -43,6 +44,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let characterSubmenu: NSMenu
     private let toggleHideItem: NSMenuItem
     private let launchAtLoginItem: NSMenuItem
+    private let accessibilitySeparator: NSMenuItem
+    private let accessibilityItem: NSMenuItem
 
     private static let minSize: CGFloat = 48
     private static let maxSize: CGFloat = 128
@@ -84,12 +87,19 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             action: nil,
             keyEquivalent: ""
         )
+        self.accessibilitySeparator = NSMenuItem.separator()
+        self.accessibilityItem = NSMenuItem(
+            title: "Enable Accessibility (Exact Icons)...",
+            action: nil,
+            keyEquivalent: ""
+        )
 
         super.init()
 
         configureStatusButton(iconURL: iconURL)
         buildMenu()
         refreshLaunchAtLoginState()
+        refreshAccessibilityState()
     }
 
     // MARK: - Public Updates
@@ -121,10 +131,17 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         launchAtLoginItem.state = enabled ? .on : .off
     }
 
+    public func refreshAccessibilityState() {
+        let isTrusted = AXIsProcessTrusted()
+        accessibilitySeparator.isHidden = isTrusted
+        accessibilityItem.isHidden = isTrusted
+    }
+
     // MARK: - NSMenuDelegate
 
     public func menuWillOpen(_ menu: NSMenu) {
         refreshLaunchAtLoginState()
+        refreshAccessibilityState()
     }
 
     // MARK: - UI Setup
@@ -185,9 +202,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         launchAtLoginItem.action = #selector(handleLaunchAtLoginClicked)
         menu.addItem(launchAtLoginItem)
 
+        // 6. Optional Accessibility onboarding item (hidden automatically once trusted)
+        menu.addItem(accessibilitySeparator)
+        accessibilityItem.target = self
+        accessibilityItem.action = #selector(handleEnableAccessibilityClicked)
+        menu.addItem(accessibilityItem)
+
         menu.addItem(.separator())
 
-        // 6. Quit Mac & Chibi
+        // 7. Quit Mac & Chibi
         let quitItem = NSMenuItem(
             title: "Quit Mac & Chibi",
             action: #selector(handleQuitClicked),
@@ -302,6 +325,13 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let updated = SMAppService.mainApp.status == .enabled
         launchAtLoginItem.state = updated ? .on : .off
         onLaunchAtLoginChanged?(updated)
+    }
+
+    @objc private func handleEnableAccessibilityClicked() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     @objc private func handleQuitClicked() {

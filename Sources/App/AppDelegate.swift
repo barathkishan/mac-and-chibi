@@ -135,6 +135,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     now: now,
                     forceBubbleRefresh: false
                 )
+            } else if case .throwSettled = event {
+                let nextIntent = self.brain.tick(world: world, now: now)
+                self.applyIntent(
+                    nextIntent,
+                    world: world,
+                    now: now,
+                    forceBubbleRefresh: false
+                )
             }
         }
 

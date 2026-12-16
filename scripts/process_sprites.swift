@@ -51,7 +51,7 @@ private let sourceDir = "/Users/bkayyy/.gemini/antigravity/brain/a780e488-697a-4
 private let repoRoot = "/Users/bkayyy/.gemini/antigravity/scratch/mac-and-chibi"
 private let spritesOutputDir = "\(repoRoot)/Resources/Characters/luffy/sprites"
 private let iconOutputPath = "\(repoRoot)/Resources/Characters/luffy/straw_hat.png"
-private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet.png"
+private let qaSheetOutputPath = "\(repoRoot)/scripts/sprite_qa_sheet_v2.png"
 
 private let sheetSpecs: [SheetSpec] = [
     SheetSpec(
@@ -92,6 +92,66 @@ private let sheetSpecs: [SheetSpec] = [
             QuadrantSpriteSpec(id: "shocked_loud", col: 1, row: 0, alignment: .bottom),
             QuadrantSpriteSpec(id: "stretch_yawn", col: 0, row: 1, alignment: .bottom),
             QuadrantSpriteSpec(id: "gear5_hype", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_run_a",
+        sourcePath: "\(sourceDir)/luffy_run_spritesheet_1797395622988.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "run_0", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "run_1", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "run_2", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "run_3", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_run_b_walk",
+        sourcePath: "\(sourceDir)/luffy_chibi_stride_v3_1797395681671.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "run_4", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "run_5", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "walk_a", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "walk_b", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_idle_alive",
+        sourcePath: "\(sourceDir)/luffy_chibi_idle_2x2_1797395610664.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "idle_stand", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "idle_blink", col: 1, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "idle_hat_adjust", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "idle_shadow_punch", col: 1, row: 1, alignment: .bottom),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_notch_upsidedown",
+        sourcePath: "\(sourceDir)/luffy_upside_down_spritesheet_1797395612039.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "notch_down_0", col: 0, row: 0, alignment: .top),
+            QuadrantSpriteSpec(id: "notch_down_1", col: 1, row: 0, alignment: .top),
+            QuadrantSpriteSpec(id: "notch_down_2", col: 0, row: 1, alignment: .top),
+            QuadrantSpriteSpec(id: "notch_down_3", col: 1, row: 1, alignment: .top),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_throw_jump",
+        sourcePath: "\(sourceDir)/luffy_physics_poses_sheet_v2_1797395640789.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "jump_crouch", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "jump_up", col: 1, row: 0, alignment: .center),
+            QuadrantSpriteSpec(id: "air_tumble", col: 0, row: 1, alignment: .center),
+            QuadrantSpriteSpec(id: "wall_bonk", col: 1, row: 1, alignment: .center),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_phone_tease",
+        sourcePath: "\(sourceDir)/luffy_chibi_2x2_sprites_sheet_1797395618820.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "phone_look_up", col: 0, row: 0, alignment: .bottom),
+            QuadrantSpriteSpec(id: "phone_leap_catch", col: 1, row: 0, alignment: .center),
+            QuadrantSpriteSpec(id: "phone_victory", col: 0, row: 1, alignment: .bottom),
+            QuadrantSpriteSpec(id: "tease_windup", col: 1, row: 1, alignment: .bottom),
         ]
     ),
 ]
@@ -544,12 +604,12 @@ func generateQAContactSheet(
     items: [(label: String, image: CGImage)],
     outputPath: String
 ) throws {
-    let canvasW = 1280
-    let canvasH = 1280
-    let cols = 4
-    let rows = 5
-    let cellW = canvasW / cols // 320
-    let cellH = canvasH / rows // 256
+    let cols = 5
+    let rows = max(1, (items.count + cols - 1) / cols)
+    let cellW = 280
+    let cellH = 256
+    let canvasW = cols * cellW
+    let canvasH = rows * cellH
 
     var pixels = [UInt8](repeating: 0, count: canvasW * canvasH * 4)
     guard let ctx = CGContext(
@@ -635,14 +695,37 @@ func run() throws {
     var qaItems: [(label: String, image: CGImage)] = []
     var writtenFiles: [(path: String, width: Int, height: Int, info: String)] = []
 
+    let lock = NSLock()
+    var firstError: Error?
+    var indexedQA: [Int: (label: String, image: CGImage)] = [:]
+    var indexedFiles: [Int: (path: String, width: Int, height: Int, info: String)] = [:]
+
+    struct Job {
+        let index: Int
+        let sheetName: String
+        let sheetBuf: RGBABuffer
+        let quadrant: QuadrantSpriteSpec
+    }
+
+    var jobs: [Job] = []
+    var nextIndex = 0
     for sheetSpec in sheetSpecs {
         let sheetBuf = try loadImageIntoRGBABuffer(path: sheetSpec.sourcePath)
         verifyCenterDividerIsClean(sheet: sheetBuf, sheetName: sheetSpec.name, inset: inset)
-
-        let halfW = sheetBuf.width / 2
-        let halfH = sheetBuf.height / 2
-
         for q in sheetSpec.quadrants {
+            jobs.append(Job(index: nextIndex, sheetName: sheetSpec.name, sheetBuf: sheetBuf, quadrant: q))
+            nextIndex += 1
+        }
+    }
+
+    DispatchQueue.concurrentPerform(iterations: jobs.count) { idx in
+        let job = jobs[idx]
+        do {
+            let sheetBuf = job.sheetBuf
+            let q = job.quadrant
+            let halfW = sheetBuf.width / 2
+            let halfH = sheetBuf.height / 2
+
             let x0 = q.col == 0 ? 0 : halfW + inset
             let x1 = q.col == 0 ? halfW - inset : sheetBuf.width
             let y0 = q.row == 0 ? 0 : halfH + inset
@@ -677,14 +760,26 @@ func run() throws {
             try writePNG(outputCG, to: outPath)
 
             let label = "\(q.id) [\(q.alignment.rawValue)] \(bbox.width)x\(bbox.height)"
-            qaItems.append((label: label, image: outputCG))
-            writtenFiles.append((
+            lock.lock()
+            indexedQA[job.index] = (label: label, image: outputCG)
+            indexedFiles[job.index] = (
                 path: outPath,
                 width: outputCG.width,
                 height: outputCG.height,
                 info: "crop=\(bbox.width)x\(bbox.height) align=\(q.alignment.rawValue)"
-            ))
+            )
+            lock.unlock()
+        } catch {
+            lock.lock()
+            if firstError == nil { firstError = error }
+            lock.unlock()
         }
+    }
+
+    if let firstError { throw firstError }
+    for idx in 0..<jobs.count {
+        if let qa = indexedQA[idx] { qaItems.append(qa) }
+        if let file = indexedFiles[idx] { writtenFiles.append(file) }
     }
 
     // Process 64x64 Straw Hat menu bar icon
@@ -732,9 +827,9 @@ func run() throws {
     try generateQAContactSheet(items: qaItems, outputPath: qaSheetOutputPath)
     writtenFiles.append((
         path: qaSheetOutputPath,
-        width: 1280,
-        height: 1280,
-        info: "QA contact sheet (4x5)"
+        width: 1400,
+        height: ((qaItems.count + 4) / 5) * 256,
+        info: "QA contact sheet"
     ))
 
     print("Processed \(writtenFiles.count) PNG files:")

@@ -11,6 +11,7 @@ public final class PetOverlayController {
     public let physics: PhysicsEngine
     public var onUserEvent: ((MacEvent) -> Void)?
     public var onBeforePasteboardWrite: (() -> Void)?
+    public var onThrowSettled: ((CGPoint) -> Void)?
     public private(set) var isHiddenByUser: Bool = false
 
     // MARK: - Windows & Views
@@ -41,9 +42,10 @@ public final class PetOverlayController {
         let clampedSize = PhysicsEngine.clampSize(initialSize)
         let initialWorld = Self.makeInitialWorldState()
         let startPos = CGPoint(
-            x: initialWorld.screen.visibleFrame.midX,
-            y: initialWorld.screen.visibleFrame.minY
+            x: initialWorld.screen.playableFrame.midX,
+            y: initialWorld.screen.playableFrame.minY
         )
+        let padding = PetWindow.padding(for: clampedSize)
 
         self.latestWorld = initialWorld
         self.physics = PhysicsEngine(initialPosition: startPos, characterSize: clampedSize)
@@ -51,8 +53,8 @@ public final class PetOverlayController {
             frame: NSRect(
                 x: 0,
                 y: 0,
-                width: clampedSize + PetWindow.spritePadding,
-                height: clampedSize + PetWindow.spritePadding
+                width: clampedSize + padding,
+                height: clampedSize + padding
             )
         )
         self.petCanvasView.characterSize = clampedSize
@@ -60,6 +62,7 @@ public final class PetOverlayController {
         self.effectsWindow = EffectsOverlayWindow(screenFrame: initialWorld.screen.frame)
 
         wireCanvasCallbacks()
+        wirePhysicsCallbacks()
     }
 
     // MARK: - Public Lifecycle & Updates
@@ -180,12 +183,17 @@ public final class PetOverlayController {
         let spriteID = resolvedSpriteID()
         if let pack = latestPack {
             petCanvasView.image = cachedSprite(for: spriteID, pack: pack)
+                ?? cachedSprite(for: fallbackSpriteID(for: spriteID), pack: pack)
                 ?? cachedSprite(for: latestPresentation.primarySprite, pack: pack)
                 ?? cachedSprite(for: .idle_sit, pack: pack)
         }
 
         petCanvasView.facingRight = physics.facingRight
         petCanvasView.characterSize = physics.characterSize
+        petCanvasView.scaleX = physics.scaleX
+        petCanvasView.scaleY = physics.scaleY
+        petCanvasView.rotationRadians = physics.rotationRadians
+        petCanvasView.verticalOffset = physics.verticalBounceOffset
 
         petWindow.updateLayout(
             bottomCenter: physics.position,
@@ -194,9 +202,7 @@ public final class PetOverlayController {
             isHidden: isHiddenByUser || physics.isHiddenOffscreen
         )
 
-        let activeParticle: ParticleKind = (hidden || physics.isDragging)
-            ? .none
-            : latestPresentation.particle
+        let activeParticle = resolvedParticle(hidden: hidden)
 
         effectsWindow.update(
             dt: dt,
@@ -207,32 +213,116 @@ public final class PetOverlayController {
             rubberArmEnd: physics.rubberArmEnd,
             particle: activeParticle,
             bubbleText: hidden ? nil : latestBubbleText,
-            isHidden: hidden
+            isHidden: hidden,
+            triggersIncomingParcelArc: latestPresentation.triggersIncomingParcelArc,
+            intentElapsed: physics.intentElapsed
         )
     }
 
+    private func resolvedParticle(hidden: Bool) -> ParticleKind {
+        guard !hidden, !physics.isDragging else { return .none }
+        if case .sprintTo = latestIntent, physics.isMoving, !physics.isFalling {
+            return .dustPuff
+        }
+        if physics.isLandingSquash && latestPresentation.particle == .none {
+            return .dustPuff
+        }
+        return latestPresentation.particle
+    }
+
     private func resolvedSpriteID() -> CharacterSpriteID {
-        if physics.isDragging || physics.isFalling {
+        if physics.isDragging {
             return .drag_dangle
+        }
+        if physics.wallBonkRemaining > 0 {
+            return .wall_bonk
+        }
+        if physics.isThrown {
+            return .air_tumble
+        }
+        if physics.isCrouchingBeforeJump {
+            return .jump_crouch
+        }
+        if physics.isJumpingArc {
+            return .jump_up
         }
         if physics.isSlingshotting {
             return .gomu_grab
         }
-        if case .walkTo = latestIntent {
-            if !physics.isMoving {
-                return .idle_sit
+        if physics.isFalling && latestIntent != .remoteClipboardCaught {
+            return .drag_dangle
+        }
+
+        switch latestIntent {
+        case .remoteClipboardCaught:
+            if physics.intentElapsed < 0.38 {
+                return .phone_look_up
+            } else if physics.intentElapsed < 0.78 {
+                return .phone_leap_catch
+            } else {
+                return .phone_victory
             }
-            let interval = max(0.08, latestPresentation.frameInterval)
-            let frameIndex = Int(animationElapsed / interval) % 2
-            let secondFrame = latestPresentation.alternateSprite ?? .walk_2
-            return frameIndex == 0 ? latestPresentation.primarySprite : secondFrame
+
+        case .teaseCursor:
+            return physics.intentElapsed < 0.18 ? .tease_windup : .gomu_grab
+
+        case .walkTo, .strollTo, .sprintTo:
+            if !physics.isMoving {
+                return .idle_stand
+            }
+
+        default:
+            break
         }
-        if let alternate = latestPresentation.alternateSprite, latestPresentation.frameInterval > 0 {
+
+        let frames = latestPresentation.frames
+        guard !frames.isEmpty else {
+            return latestPresentation.primarySprite
+        }
+
+        if latestPresentation.speedCoupledFrames {
+            let strideStep: CGFloat = frames.count >= 5 ? 22 : 26
+            let index = Int(physics.strideDistance / strideStep) % frames.count
+            return frames[index]
+        }
+
+        if frames.count > 1 && latestPresentation.frameInterval > 0 {
             let interval = max(0.06, latestPresentation.frameInterval)
-            let frameIndex = Int(animationElapsed / interval) % 2
-            return frameIndex == 0 ? latestPresentation.primarySprite : alternate
+            let rawIndex = Int(animationElapsed / interval)
+            let index = latestPresentation.loopAnimation
+                ? (rawIndex % frames.count)
+                : min(rawIndex, frames.count - 1)
+            return frames[index]
         }
-        return latestPresentation.primarySprite
+
+        return frames[0]
+    }
+
+    private func fallbackSpriteID(for spriteID: CharacterSpriteID) -> CharacterSpriteID {
+        switch spriteID {
+        case .wall_bonk:
+            return .shocked_loud
+        case .air_tumble:
+            return .drag_dangle
+        case .jump_crouch:
+            return .idle_sit
+        case .jump_up:
+            return .catch_happy
+        case .phone_look_up:
+            return .peek_notch
+        case .phone_leap_catch, .phone_victory:
+            return .catch_happy
+        case .tease_windup:
+            return .gomu_grab
+        case .idle_stand, .idle_blink, .idle_hat_adjust, .idle_shadow_punch:
+            return .idle_sit
+        case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3:
+            return .peek_notch
+        case .run_0, .run_1, .run_2, .run_3, .run_4, .run_5, .walk_a, .walk_b:
+            return .walk_1
+        default:
+            return latestPresentation.primarySprite
+        }
     }
 
     private func cachedSprite(for spriteID: CharacterSpriteID, pack: CharacterPack) -> NSImage? {
@@ -270,9 +360,13 @@ public final class PetOverlayController {
         petCanvasView.onDragMoved = { [weak self] newBottomCenter in
             self?.physics.dragTo(newBottomCenter)
         }
-        petCanvasView.onDragEnded = { [weak self] finalBottomCenter in
+        petCanvasView.onDragEnded = { [weak self] finalBottomCenter, releaseVelocity in
             guard let self else { return }
-            self.physics.endDrag(at: finalBottomCenter, world: self.latestWorld)
+            self.physics.endDrag(
+                at: finalBottomCenter,
+                releaseVelocity: releaseVelocity,
+                world: self.latestWorld
+            )
             self.onUserEvent?(.userDragEnded(position: finalBottomCenter))
         }
         petCanvasView.onBeforePasteboardWrite = { [weak self] in
@@ -283,6 +377,14 @@ public final class PetOverlayController {
         }
     }
 
+    private func wirePhysicsCallbacks() {
+        physics.onThrowSettled = { [weak self] settledPosition in
+            guard let self else { return }
+            self.onThrowSettled?(settledPosition)
+            self.onUserEvent?(.throwSettled(position: settledPosition))
+        }
+    }
+
     private static func makeInitialWorldState() -> WorldState {
         guard let main = NSScreen.main else {
             return WorldState()
@@ -290,6 +392,7 @@ public final class PetOverlayController {
         let geometry = ScreenGeometry(
             frame: main.frame,
             visibleFrame: main.visibleFrame,
+            playableFrame: main.visibleFrame,
             notchRect: nil,
             batteryAnchorX: main.frame.maxX - 110,
             wifiAnchorX: main.frame.maxX - 144,

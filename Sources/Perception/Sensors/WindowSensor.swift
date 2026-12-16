@@ -15,6 +15,16 @@ internal final class WindowSensor {
         let isFullScreenActive: Bool
     }
 
+    private struct Layer0WindowEntry {
+        let pid: pid_t
+        let frame: CGRect
+    }
+
+    private struct MenuBarStatusWindow {
+        let name: String?
+        let frame: CGRect
+    }
+
     private static let excludedOwnerNames: Set<String> = [
         "Dock",
         "Window Server",
@@ -26,6 +36,17 @@ internal final class WindowSensor {
         "com.apple.dock",
         "com.apple.WindowServer",
         "com.apple.wallpaper.agent"
+    ]
+
+    private static let menuBarStatusOwners: Set<String> = [
+        "Control Center",
+        "ControlCenter",
+        "SystemUIServer"
+    ]
+
+    private static let menuBarStatusBundleIDs: Set<String> = [
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver"
     ]
 
     private var cachedAXAnchors: (screenFrame: CGRect, batteryX: CGFloat?, wifiX: CGFloat?, sampledAt: Date)?
@@ -46,8 +67,6 @@ internal final class WindowSensor {
         }
 
         let primaryScreenHeight = primaryScreen?.frame.height ?? screen.frame.height
-        let screenGeometry = buildScreenGeometry(for: screen, now: now)
-
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let frontmostApp = NSWorkspace.shared.frontmostApplication
         let frontmostPID = frontmostApp?.processIdentifier
@@ -57,10 +76,20 @@ internal final class WindowSensor {
             appsByPID[app.processIdentifier] = app
         }
 
+        let overlayRawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        let screenGeometry = buildScreenGeometry(
+            for: screen,
+            primaryScreenHeight: primaryScreenHeight,
+            overlayRawList: overlayRawList,
+            appsByPID: appsByPID,
+            now: now
+        )
+
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
 
         var windows: [WindowInfo] = []
+        var layer0Entries: [Layer0WindowEntry] = []
         var searchBarFrame: CGRect?
         var assignedFrontmost = false
 
@@ -77,6 +106,10 @@ internal final class WindowSensor {
 
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             if alpha <= 0.01 { continue }
+
+            if let isOnScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue, !isOnScreen {
+                continue
+            }
 
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
@@ -102,12 +135,16 @@ internal final class WindowSensor {
 
             // Skip Finder desktop backdrop window if it ever appears at layer 0.
             let isFinder = (bundleID == "com.apple.finder") || (ownerName == "Finder")
-            if isFinder && Self.isFinderBackdrop(windowName: windowName, frame: appKitFrame, screenFrame: screen.frame) {
+            let windowScreenFrame = (Self.screenContaining(rect: appKitFrame) ?? screen).frame
+            if isFinder && Self.isFinderBackdrop(windowName: windowName, frame: appKitFrame, screenFrame: windowScreenFrame) {
                 continue
             }
 
             guard appKitFrame.width >= 260, appKitFrame.height >= 140 else { continue }
 
+            layer0Entries.append(Layer0WindowEntry(pid: pid, frame: appKitFrame))
+
+            // CGWindowListCopyWindowInfo is ordered front-to-back; mark only the topmost matching window.
             let windowID = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
             let isFrontmost: Bool
             if !assignedFrontmost, let frontmostPID, pid == frontmostPID {
@@ -132,6 +169,12 @@ internal final class WindowSensor {
             frontmostApp: frontmostApp,
             ownPID: ownPID,
             windows: windows,
+            layer0Entries: layer0Entries,
+            activeScreen: screen,
+            activeScreenMenuBarVisible: screenGeometry.isMenuBarVisible,
+            activeScreenMenuBarHeight: screenGeometry.menuBarHeight,
+            primaryScreenHeight: primaryScreenHeight,
+            overlayRawList: overlayRawList,
             fallbackScreen: screen
         )
 
@@ -143,15 +186,36 @@ internal final class WindowSensor {
         )
     }
 
-    private func buildScreenGeometry(for screen: NSScreen, now: Date) -> ScreenGeometry {
+    private func buildScreenGeometry(
+        for screen: NSScreen,
+        primaryScreenHeight: CGFloat,
+        overlayRawList: [[String: Any]],
+        appsByPID: [pid_t: NSRunningApplication],
+        now: Date
+    ) -> ScreenGeometry {
         let frame = screen.frame
         let visibleFrame = screen.visibleFrame
 
-        let rawMenuBarHeight = max(0, frame.maxY - visibleFrame.maxY)
-        let fallbackMenuBarHeight = screen.safeAreaInsets.top > 0
-            ? screen.safeAreaInsets.top
-            : NSStatusBar.system.thickness
-        let menuBarHeight = rawMenuBarHeight > 0 ? rawMenuBarHeight : fallbackMenuBarHeight
+        let dockDefaults = UserDefaults(suiteName: "com.apple.dock")
+        let dockAutohide = dockDefaults?.bool(forKey: "autohide") ?? false
+        let rawOrientation = dockDefaults?.string(forKey: "orientation")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let dockOrientation = (rawOrientation?.isEmpty == false ? rawOrientation! : "bottom")
+
+        let playableFrame = Self.computePlayableFrame(
+            frame: frame,
+            visibleFrame: visibleFrame,
+            dockAutohide: dockAutohide,
+            dockOrientation: dockOrientation
+        )
+
+        let menuBarHeight = Self.computeMenuBarHeight(for: screen)
+        let isMenuBarVisible = Self.detectMenuBarVisible(
+            on: frame,
+            primaryScreenHeight: primaryScreenHeight,
+            overlayRawList: overlayRawList
+        )
 
         var notchRect: CGRect?
         if screen.safeAreaInsets.top > 0,
@@ -170,21 +234,151 @@ internal final class WindowSensor {
             )
         }
 
-        let fallbackBatteryX = frame.maxX - 108
-        let fallbackWifiX = frame.maxX - 142
-        let (axBatteryX, axWifiX) = resolveMenuBarAnchors(for: frame, now: now)
+        let (batteryAnchorX, wifiAnchorX) = resolveMenuBarAnchors(
+            for: frame,
+            primaryScreenHeight: primaryScreenHeight,
+            overlayRawList: overlayRawList,
+            appsByPID: appsByPID,
+            now: now
+        )
 
         return ScreenGeometry(
             frame: frame,
             visibleFrame: visibleFrame,
+            playableFrame: playableFrame,
             notchRect: notchRect,
-            batteryAnchorX: axBatteryX ?? fallbackBatteryX,
-            wifiAnchorX: axWifiX ?? fallbackWifiX,
-            menuBarHeight: menuBarHeight
+            batteryAnchorX: batteryAnchorX,
+            wifiAnchorX: wifiAnchorX,
+            menuBarHeight: menuBarHeight,
+            dockAutohide: dockAutohide,
+            dockOrientation: dockOrientation,
+            isMenuBarVisible: isMenuBarVisible
         )
     }
 
-    private func resolveMenuBarAnchors(for screenFrame: CGRect, now: Date) -> (CGFloat?, CGFloat?) {
+    private static func computePlayableFrame(
+        frame: CGRect,
+        visibleFrame: CGRect,
+        dockAutohide: Bool,
+        dockOrientation: String
+    ) -> CGRect {
+        var playable = visibleFrame
+        guard dockAutohide else { return playable }
+
+        let bezelMargin: CGFloat = 6
+        switch dockOrientation {
+        case "bottom":
+            if visibleFrame.minY <= frame.minY + 2 {
+                let targetMinY = frame.minY + bezelMargin
+                let inset = max(0, targetMinY - playable.minY)
+                playable.origin.y = targetMinY
+                playable.size.height = max(0, playable.height - inset)
+            }
+        case "left":
+            if visibleFrame.minX <= frame.minX + 2 {
+                let targetMinX = frame.minX + bezelMargin
+                let inset = max(0, targetMinX - playable.minX)
+                playable.origin.x = targetMinX
+                playable.size.width = max(0, playable.width - inset)
+            }
+        case "right":
+            if visibleFrame.maxX >= frame.maxX - 2 {
+                let targetMaxX = frame.maxX - bezelMargin
+                let inset = max(0, playable.maxX - targetMaxX)
+                playable.size.width = max(0, playable.width - inset)
+            }
+        default:
+            break
+        }
+
+        return playable
+    }
+
+    private static func computeMenuBarHeight(for screen: NSScreen) -> CGFloat {
+        let rawMenuBarHeight = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let fallbackMenuBarHeight = screen.safeAreaInsets.top > 0
+            ? screen.safeAreaInsets.top
+            : NSStatusBar.system.thickness
+        return rawMenuBarHeight > 0 ? rawMenuBarHeight : fallbackMenuBarHeight
+    }
+
+    private static func detectMenuBarVisible(
+        on screenFrame: CGRect,
+        primaryScreenHeight: CGFloat,
+        overlayRawList: [[String: Any]]
+    ) -> Bool {
+        for info in overlayRawList {
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 24 else { continue }
+
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            guard ownerName == "Window Server" || ownerName == "WindowServer" else { continue }
+
+            let windowName = info[kCGWindowName as String] as? String
+            guard windowName == "Menubar" else { continue }
+
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+            else {
+                continue
+            }
+
+            let appKitFrame = quartzToAppKit(quartzBounds, primaryScreenHeight: primaryScreenHeight)
+            let intersection = screenFrame.intersection(appKitFrame)
+            if !intersection.isNull && intersection.width >= screenFrame.width * 0.5 && intersection.height > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func resolveMenuBarAnchors(
+        for screenFrame: CGRect,
+        primaryScreenHeight: CGFloat,
+        overlayRawList: [[String: Any]],
+        appsByPID: [pid_t: NSRunningApplication],
+        now: Date
+    ) -> (CGFloat, CGFloat) {
+        // Tier 1: Accessibility traversal (depth 3) when trusted.
+        var (batteryX, wifiX) = resolveAXMenuBarAnchors(for: screenFrame, now: now)
+
+        // Tier 2: Layer-25 ControlCenter / SystemUIServer status-item windows.
+        let statusWindows = Self.collectLayer25StatusWindows(
+            on: screenFrame,
+            primaryScreenHeight: primaryScreenHeight,
+            overlayRawList: overlayRawList,
+            appsByPID: appsByPID
+        )
+
+        for statusWindow in statusWindows {
+            guard let lowerName = statusWindow.name?.lowercased(), !lowerName.isEmpty else { continue }
+            if batteryX == nil && lowerName.contains("battery") {
+                batteryX = statusWindow.frame.midX
+            }
+            if wifiX == nil && (lowerName.contains("wi-fi") || lowerName.contains("wifi")) {
+                wifiX = statusWindow.frame.midX
+            }
+        }
+
+        // Tier 3: Zero-permission ControlCenter Preferred-Position estimator.
+        if batteryX == nil || wifiX == nil {
+            let estimated = Self.estimateControlCenterAnchors(
+                on: screenFrame,
+                statusWindows: statusWindows
+            )
+            batteryX = batteryX ?? estimated.batteryX
+            wifiX = wifiX ?? estimated.wifiX
+        }
+
+        let clampedBatteryX = Self.clampMenuBarAnchorX(batteryX ?? (screenFrame.maxX - 108), in: screenFrame)
+        let clampedWifiX = Self.clampMenuBarAnchorX(wifiX ?? (screenFrame.maxX - 142), in: screenFrame)
+        return (clampedBatteryX, clampedWifiX)
+    }
+
+    private func resolveAXMenuBarAnchors(for screenFrame: CGRect, now: Date) -> (CGFloat?, CGFloat?) {
         guard AXIsProcessTrusted() else {
             cachedAXAnchors = nil
             return (nil, nil)
@@ -199,9 +393,10 @@ internal final class WindowSensor {
         var foundBatteryX: CGFloat?
         var foundWifiX: CGFloat?
 
-        let targetBundleIDs = ["com.apple.controlcenter", "com.apple.systemuiserver"]
         for app in NSWorkspace.shared.runningApplications {
-            guard let bundleID = app.bundleIdentifier, targetBundleIDs.contains(bundleID) else {
+            guard let bundleID = app.bundleIdentifier,
+                  Self.menuBarStatusBundleIDs.contains(bundleID)
+            else {
                 continue
             }
 
@@ -210,31 +405,17 @@ internal final class WindowSensor {
                 ?? Self.copyAXElementAttribute(appElement, attribute: kAXMenuBarAttribute)
 
             guard let bar = extrasBar else { continue }
-            let items = Self.copyAXChildren(bar)
+            Self.traverseAXMenuBarAnchors(
+                element: bar,
+                depth: 0,
+                maxDepth: 3,
+                screenFrame: screenFrame,
+                batteryX: &foundBatteryX,
+                wifiX: &foundWifiX
+            )
 
-            for item in items {
-                guard let centerX = Self.readAXElementCenterX(item),
-                      centerX >= screenFrame.minX,
-                      centerX <= screenFrame.maxX
-                else {
-                    continue
-                }
-
-                let label = [
-                    Self.copyAXStringAttribute(item, attribute: kAXIdentifierAttribute),
-                    Self.copyAXStringAttribute(item, attribute: kAXDescriptionAttribute),
-                    Self.copyAXStringAttribute(item, attribute: kAXTitleAttribute)
-                ]
-                .compactMap { $0 }
-                .joined(separator: " ")
-                .lowercased()
-
-                if foundBatteryX == nil && label.contains("battery") {
-                    foundBatteryX = centerX
-                }
-                if foundWifiX == nil && (label.contains("wi-fi") || label.contains("wifi")) {
-                    foundWifiX = centerX
-                }
+            if foundBatteryX != nil && foundWifiX != nil {
+                break
             }
         }
 
@@ -242,10 +423,186 @@ internal final class WindowSensor {
         return (foundBatteryX, foundWifiX)
     }
 
+    private static func traverseAXMenuBarAnchors(
+        element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        screenFrame: CGRect,
+        batteryX: inout CGFloat?,
+        wifiX: inout CGFloat?
+    ) {
+        if batteryX != nil && wifiX != nil { return }
+
+        if depth > 0,
+           let axFrame = readAXElementFrame(element),
+           axFrame.width > 0,
+           axFrame.width <= 200,
+           axFrame.midX >= screenFrame.minX,
+           axFrame.midX <= screenFrame.maxX {
+            let label = [
+                copyAXStringAttribute(element, attribute: kAXIdentifierAttribute),
+                copyAXStringAttribute(element, attribute: kAXDescriptionAttribute),
+                copyAXStringAttribute(element, attribute: kAXTitleAttribute)
+            ]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .lowercased()
+
+            if batteryX == nil && label.contains("battery") {
+                batteryX = axFrame.midX
+            }
+            if wifiX == nil && (label.contains("wi-fi") || label.contains("wifi")) {
+                wifiX = axFrame.midX
+            }
+        }
+
+        guard depth < maxDepth else { return }
+        for child in copyAXChildren(element) {
+            traverseAXMenuBarAnchors(
+                element: child,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                screenFrame: screenFrame,
+                batteryX: &batteryX,
+                wifiX: &wifiX
+            )
+            if batteryX != nil && wifiX != nil { return }
+        }
+    }
+
+    private static func collectLayer25StatusWindows(
+        on screenFrame: CGRect,
+        primaryScreenHeight: CGFloat,
+        overlayRawList: [[String: Any]],
+        appsByPID: [pid_t: NSRunningApplication]
+    ) -> [MenuBarStatusWindow] {
+        var results: [MenuBarStatusWindow] = []
+
+        for info in overlayRawList {
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 25 else { continue }
+
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber).map { pid_t($0.int32Value) }
+            let bundleID = pid.flatMap { appsByPID[$0]?.bundleIdentifier }
+
+            let isMenuBarOwner = menuBarStatusOwners.contains(ownerName)
+                || (bundleID.map { menuBarStatusBundleIDs.contains($0) } ?? false)
+            guard isMenuBarOwner else { continue }
+
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+            else {
+                continue
+            }
+
+            let appKitFrame = quartzToAppKit(quartzBounds, primaryScreenHeight: primaryScreenHeight)
+            guard appKitFrame.maxY >= screenFrame.maxY - 46,
+                  appKitFrame.width >= 16,
+                  appKitFrame.width <= 120,
+                  appKitFrame.midX >= screenFrame.minX,
+                  appKitFrame.midX <= screenFrame.maxX
+            else {
+                continue
+            }
+
+            let windowName = info[kCGWindowName as String] as? String
+            results.append(MenuBarStatusWindow(name: windowName, frame: appKitFrame))
+        }
+
+        return results
+    }
+
+    private static func estimateControlCenterAnchors(
+        on screenFrame: CGRect,
+        statusWindows: [MenuBarStatusWindow]
+    ) -> (batteryX: CGFloat, wifiX: CGFloat) {
+        let ccDefaults = UserDefaults(suiteName: "com.apple.controlcenter")
+
+        let isBatteryVisible = (ccDefaults?.object(forKey: "NSStatusItem VisibleCC Battery") as? NSNumber)?.intValue != 0
+        let isWifiVisible = (ccDefaults?.object(forKey: "NSStatusItem VisibleCC WiFi") as? NSNumber)?.intValue != 0
+
+        let batteryPref = (ccDefaults?.object(forKey: "NSStatusItem Preferred Position Battery") as? NSNumber)
+            .map { CGFloat($0.doubleValue) }
+        let wifiPref = (ccDefaults?.object(forKey: "NSStatusItem Preferred Position WiFi") as? NSNumber)
+            .map { CGFloat($0.doubleValue) }
+
+        var pairedBatteryX: CGFloat?
+        var pairedWifiX: CGFloat?
+
+        if statusWindows.count >= 2, let ccDict = ccDefaults?.dictionaryRepresentation() {
+            let prefix = "NSStatusItem Preferred Position "
+            var rankedVisibleItems: [(key: String, preferredPos: CGFloat)] = []
+
+            for (rawKey, rawValue) in ccDict where rawKey.hasPrefix(prefix) {
+                guard let number = rawValue as? NSNumber else { continue }
+                let itemKey = String(rawKey.dropFirst(prefix.count))
+                let visibleKey = "NSStatusItem VisibleCC \(itemKey)"
+                let visible = (ccDict[visibleKey] as? NSNumber)?.intValue != 0
+                if visible {
+                    rankedVisibleItems.append((key: itemKey, preferredPos: CGFloat(number.doubleValue)))
+                }
+            }
+
+            rankedVisibleItems.sort { $0.preferredPos < $1.preferredPos }
+            let sortedWindowsRightToLeft = statusWindows.sorted { $0.frame.midX > $1.frame.midX }
+
+            if rankedVisibleItems.count == sortedWindowsRightToLeft.count {
+                for (index, item) in rankedVisibleItems.enumerated() {
+                    let lowerKey = item.key.lowercased()
+                    let x = sortedWindowsRightToLeft[index].frame.midX
+                    if lowerKey == "battery" {
+                        pairedBatteryX = x
+                    } else if lowerKey == "wifi" || lowerKey == "wi-fi" {
+                        pairedWifiX = x
+                    }
+                }
+            }
+        }
+
+        let estimatedBatteryX: CGFloat
+        if let pairedBatteryX {
+            estimatedBatteryX = pairedBatteryX
+        } else if isBatteryVisible, let batteryPref {
+            estimatedBatteryX = screenFrame.maxX - (batteryPref >= 80 ? batteryPref : (92 + batteryPref * 0.5))
+        } else {
+            estimatedBatteryX = screenFrame.maxX - 108
+        }
+
+        let estimatedWifiX: CGFloat
+        if let pairedWifiX {
+            estimatedWifiX = pairedWifiX
+        } else if isWifiVisible, let wifiPref {
+            estimatedWifiX = screenFrame.maxX - (wifiPref >= 80 ? wifiPref : (130 + wifiPref * 0.5))
+        } else {
+            estimatedWifiX = screenFrame.maxX - 142
+        }
+
+        return (
+            clampMenuBarAnchorX(estimatedBatteryX, in: screenFrame),
+            clampMenuBarAnchorX(estimatedWifiX, in: screenFrame)
+        )
+    }
+
+    private static func clampMenuBarAnchorX(_ x: CGFloat, in screenFrame: CGRect) -> CGFloat {
+        let maxAllowed = screenFrame.maxX - 28
+        let minAllowed = min(screenFrame.midX + 40, maxAllowed)
+        return min(maxAllowed, max(minAllowed, x))
+    }
+
     private func detectFullScreen(
         frontmostApp: NSRunningApplication?,
         ownPID: pid_t,
         windows: [WindowInfo],
+        layer0Entries: [Layer0WindowEntry],
+        activeScreen: NSScreen,
+        activeScreenMenuBarVisible: Bool,
+        activeScreenMenuBarHeight: CGFloat,
+        primaryScreenHeight: CGFloat,
+        overlayRawList: [[String: Any]],
         fallbackScreen: NSScreen
     ) -> Bool {
         guard let frontmostApp else { return false }
@@ -271,8 +628,43 @@ internal final class WindowSensor {
 
         let targetScreen = Self.screenContaining(rect: frontWindow.appKitFrame) ?? fallbackScreen
         let targetFrame = targetScreen.frame
-        return frontWindow.appKitFrame.width >= targetFrame.width * 0.98
-            && frontWindow.appKitFrame.height >= targetFrame.height * 0.98
+
+        if frontWindow.appKitFrame.width >= targetFrame.width * 0.98
+            && frontWindow.appKitFrame.height >= targetFrame.height * 0.98 {
+            return true
+        }
+
+        // Notched MacBook full-screen video (e.g. Brave/Chrome/Safari) fills width and
+        // height below the notch while either hiding the menu bar or isolating the Space.
+        let targetMenuBarHeight = targetFrame == activeScreen.frame
+            ? activeScreenMenuBarHeight
+            : Self.computeMenuBarHeight(for: targetScreen)
+        let notchClearance = max(targetScreen.safeAreaInsets.top, targetMenuBarHeight)
+
+        if frontWindow.appKitFrame.width >= targetFrame.width * 0.98,
+           frontWindow.appKitFrame.height >= (targetFrame.height - notchClearance) * 0.98 {
+            let targetMenuBarVisible = targetFrame == activeScreen.frame
+                ? activeScreenMenuBarVisible
+                : Self.detectMenuBarVisible(
+                    on: targetFrame,
+                    primaryScreenHeight: primaryScreenHeight,
+                    overlayRawList: overlayRawList
+                )
+
+            var uniqueLayer0PIDs: Set<pid_t> = []
+            for entry in layer0Entries {
+                let entryScreen = Self.screenContaining(rect: entry.frame) ?? fallbackScreen
+                if entryScreen.frame == targetFrame {
+                    uniqueLayer0PIDs.insert(entry.pid)
+                }
+            }
+
+            if !targetMenuBarVisible || uniqueLayer0PIDs.count <= 1 {
+                return true
+            }
+        }
+
+        return false
     }
 
     private static func quartzToAppKit(_ quartzRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
@@ -354,7 +746,7 @@ internal final class WindowSensor {
         return value as? Bool
     }
 
-    private static func readAXElementCenterX(_ element: AXUIElement) -> CGFloat? {
+    private static func readAXElementFrame(_ element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
 
@@ -379,7 +771,7 @@ internal final class WindowSensor {
             return nil
         }
 
-        return point.x + size.width * 0.5
+        return CGRect(origin: point, size: size)
     }
 }
 

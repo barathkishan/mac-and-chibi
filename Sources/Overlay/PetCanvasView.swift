@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import UniformTypeIdentifiers
 import MacAndChibiCore
 
@@ -32,6 +33,38 @@ public final class PetCanvasView: NSView {
         }
     }
 
+    public var scaleX: CGFloat = 1.0 {
+        didSet {
+            if abs(scaleX - oldValue) > 0.0005 {
+                needsDisplay = true
+            }
+        }
+    }
+
+    public var scaleY: CGFloat = 1.0 {
+        didSet {
+            if abs(scaleY - oldValue) > 0.0005 {
+                needsDisplay = true
+            }
+        }
+    }
+
+    public var rotationRadians: CGFloat = 0.0 {
+        didSet {
+            if abs(rotationRadians - oldValue) > 0.0005 {
+                needsDisplay = true
+            }
+        }
+    }
+
+    public var verticalOffset: CGFloat = 0.0 {
+        didSet {
+            if abs(verticalOffset - oldValue) > 0.05 {
+                needsDisplay = true
+            }
+        }
+    }
+
     public private(set) var isDragHoveringContent: Bool = false
 
     // MARK: - Callbacks
@@ -41,11 +74,16 @@ public final class PetCanvasView: NSView {
     public var onDoubleClicked: (() -> Void)?
     public var onDragStarted: (() -> Void)?
     public var onDragMoved: ((CGPoint) -> Void)?
-    public var onDragEnded: ((CGPoint) -> Void)?
+    public var onDragEnded: ((CGPoint, CGVector) -> Void)?
     public var onBeforePasteboardWrite: (() -> Void)?
     public var onContentDroppedToClipboard: (() -> Void)?
 
     // MARK: - Interaction Tracking
+
+    private struct DragSample {
+        let point: CGPoint
+        let time: CFTimeInterval
+    }
 
     private var trackingArea: NSTrackingArea?
     private var hoverTimer: Timer?
@@ -53,9 +91,13 @@ public final class PetCanvasView: NSView {
     private var mouseDownScreenPoint: CGPoint = .zero
     private var dragOffsetFromBottomCenter: CGPoint = .zero
     private var isDraggingSession: Bool = false
+    private var dragHistory: [DragSample] = []
 
-    private static let hoverDwellDuration: TimeInterval = 1.8
+    private static let hoverDwellDuration: TimeInterval = 1.5
     private static let dragThreshold: CGFloat = 4.0
+    private static let maxDragSamples: Int = 6
+    private static let velocityWindowSeconds: TimeInterval = 0.11
+    private static let maxThrowVelocity: CGFloat = 2200.0
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif"
     ]
@@ -120,12 +162,21 @@ public final class PetCanvasView: NSView {
 
         if let image {
             let drawRect = aspectFitBottomAnchoredRect(for: image.size, inside: spriteBounds)
-            if !facingRight {
-                let transform = NSAffineTransform()
-                transform.translateX(by: drawRect.midX * 2, yBy: 0)
-                transform.scaleX(by: -1, yBy: 1)
-                transform.concat()
+            let isMidAirRotation = abs(rotationRadians) > 0.18
+            let pivot = isMidAirRotation
+                ? CGPoint(x: drawRect.midX, y: drawRect.midY)
+                : CGPoint(x: drawRect.midX, y: drawRect.minY)
+            let flipX: CGFloat = facingRight ? 1.0 : -1.0
+
+            let transform = NSAffineTransform()
+            transform.translateX(by: pivot.x, yBy: pivot.y + verticalOffset)
+            if abs(rotationRadians) > 0.0005 {
+                transform.rotate(byRadians: rotationRadians)
             }
+            transform.scaleX(by: scaleX * flipX, yBy: scaleY)
+            transform.translateX(by: -pivot.x, yBy: -pivot.y)
+            transform.concat()
+
             image.draw(
                 in: drawRect,
                 from: .zero,
@@ -247,6 +298,7 @@ public final class PetCanvasView: NSView {
     public override func mouseDown(with event: NSEvent) {
         cancelHoverTracking()
         isDraggingSession = false
+        dragHistory.removeAll(keepingCapacity: true)
         mouseDownScreenPoint = NSEvent.mouseLocation
 
         let bottomCenter = currentWindowBottomCenter()
@@ -259,21 +311,29 @@ public final class PetCanvasView: NSView {
 
     public override func mouseDragged(with event: NSEvent) {
         let current = NSEvent.mouseLocation
+        let now = CACurrentMediaTime()
         let distance = hypot(
             current.x - mouseDownScreenPoint.x,
             current.y - mouseDownScreenPoint.y
         )
 
+        let target = CGPoint(
+            x: current.x - dragOffsetFromBottomCenter.x,
+            y: current.y - dragOffsetFromBottomCenter.y
+        )
+
         if !isDraggingSession && distance > Self.dragThreshold {
             isDraggingSession = true
+            let startTarget = CGPoint(
+                x: mouseDownScreenPoint.x - dragOffsetFromBottomCenter.x,
+                y: mouseDownScreenPoint.y - dragOffsetFromBottomCenter.y
+            )
+            recordDragSample(point: startTarget, time: now)
             onDragStarted?()
         }
 
         if isDraggingSession {
-            let target = CGPoint(
-                x: current.x - dragOffsetFromBottomCenter.x,
-                y: current.y - dragOffsetFromBottomCenter.y
-            )
+            recordDragSample(point: target, time: now)
             onDragMoved?(target)
         }
     }
@@ -282,13 +342,18 @@ public final class PetCanvasView: NSView {
         if isDraggingSession {
             isDraggingSession = false
             let current = NSEvent.mouseLocation
+            let now = CACurrentMediaTime()
             let target = CGPoint(
                 x: current.x - dragOffsetFromBottomCenter.x,
                 y: current.y - dragOffsetFromBottomCenter.y
             )
-            onDragEnded?(target)
+            let releaseVelocity = computeReleaseVelocity(releasePoint: target, releaseTime: now)
+            dragHistory.removeAll(keepingCapacity: true)
+            onDragEnded?(target, releaseVelocity)
             return
         }
+
+        dragHistory.removeAll(keepingCapacity: true)
 
         if event.clickCount == 2 {
             onDoubleClicked?()
@@ -298,13 +363,61 @@ public final class PetCanvasView: NSView {
         // Strict guardrail: clickCount == 1 with no drag does NOTHING and never steals focus.
     }
 
+    private func recordDragSample(point: CGPoint, time: CFTimeInterval) {
+        dragHistory.append(DragSample(point: point, time: time))
+        if dragHistory.count > Self.maxDragSamples {
+            dragHistory.removeFirst(dragHistory.count - Self.maxDragSamples)
+        }
+    }
+
+    private func computeReleaseVelocity(releasePoint: CGPoint, releaseTime: CFTimeInterval) -> CGVector {
+        guard let latest = dragHistory.last else { return .zero }
+
+        // If the user paused movement before releasing, treat as a gentle drop rather than a stale fling.
+        if releaseTime - latest.time > 0.12 {
+            return .zero
+        }
+
+        let endSample = DragSample(point: releasePoint, time: releaseTime)
+        let windowCutoff = releaseTime - Self.velocityWindowSeconds
+        let earlier = dragHistory.first(where: { $0.time >= windowCutoff && (releaseTime - $0.time) >= 0.008 })
+            ?? dragHistory.first(where: { (releaseTime - $0.time) >= 0.008 })
+            ?? latest
+
+        let dt = releaseTime - earlier.time
+        guard dt >= 0.004 else {
+            // Fallback to difference between oldest and newest buffered samples if mouseUp coincided with last drag.
+            guard dragHistory.count >= 2, let first = dragHistory.first else {
+                return .zero
+            }
+            let spanDT = latest.time - first.time
+            guard spanDT >= 0.004 else { return .zero }
+            let rawVX = (latest.point.x - first.point.x) / CGFloat(spanDT)
+            let rawVY = (latest.point.y - first.point.y) / CGFloat(spanDT)
+            return clampVelocity(CGVector(dx: rawVX, dy: rawVY))
+        }
+
+        let rawVX = (endSample.point.x - earlier.point.x) / CGFloat(dt)
+        let rawVY = (endSample.point.y - earlier.point.y) / CGFloat(dt)
+        return clampVelocity(CGVector(dx: rawVX, dy: rawVY))
+    }
+
+    private func clampVelocity(_ v: CGVector) -> CGVector {
+        let limit = Self.maxThrowVelocity
+        return CGVector(
+            dx: min(max(v.dx, -limit), limit),
+            dy: min(max(v.dy, -limit), limit)
+        )
+    }
+
     private func currentWindowBottomCenter() -> CGPoint {
+        let halfPadding = PetWindow.padding(for: characterSize) * 0.5
         guard let winFrame = window?.frame else {
-            return CGPoint(x: bounds.midX, y: bounds.minY + PetWindow.spritePadding * 0.5)
+            return CGPoint(x: bounds.midX, y: bounds.minY + halfPadding)
         }
         return CGPoint(
             x: winFrame.midX,
-            y: winFrame.minY + PetWindow.spritePadding * 0.5
+            y: winFrame.minY + halfPadding
         )
     }
 

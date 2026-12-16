@@ -19,6 +19,30 @@ public enum CharacterSpriteID: String, CaseIterable, Sendable, Codable {
     case shocked_loud
     case stretch_yawn
     case gear5_hype
+    case run_0
+    case run_1
+    case run_2
+    case run_3
+    case run_4
+    case run_5
+    case walk_a
+    case walk_b
+    case idle_stand
+    case idle_blink
+    case idle_hat_adjust
+    case idle_shadow_punch
+    case notch_down_0
+    case notch_down_1
+    case notch_down_2
+    case notch_down_3
+    case jump_crouch
+    case jump_up
+    case air_tumble
+    case wall_bonk
+    case phone_look_up
+    case phone_leap_catch
+    case phone_victory
+    case tease_windup
 }
 
 /// Visual-only ambient particles rendered around the character.
@@ -31,6 +55,9 @@ public enum ParticleKind: String, Sendable, Codable {
     case sweat
     case questionMark
     case clouds
+    case dustPuff
+    case impactBurst
+    case boopPop
 }
 
 /// Traversal physics flavor defined by a CharacterPack.
@@ -64,28 +91,49 @@ public struct PersonalityWeights: Sendable, Codable, Equatable {
 public struct IntentPresentation: Sendable, Equatable {
     public var primarySprite: CharacterSpriteID
     public var alternateSprite: CharacterSpriteID?
+    public var frames: [CharacterSpriteID]
     public var frameInterval: TimeInterval
     public var particle: ParticleKind
     public var bubbleKey: String?
     public var usesRubberArm: Bool
     public var duration: TimeInterval?
+    public var loopAnimation: Bool
+    public var speedCoupledFrames: Bool
+    public var isUpsideDownNotch: Bool
+    public var triggersIncomingParcelArc: Bool
 
     public init(
         primarySprite: CharacterSpriteID,
         alternateSprite: CharacterSpriteID? = nil,
+        frames: [CharacterSpriteID]? = nil,
         frameInterval: TimeInterval = 0.25,
         particle: ParticleKind = .none,
         bubbleKey: String? = nil,
         usesRubberArm: Bool = false,
-        duration: TimeInterval? = nil
+        duration: TimeInterval? = nil,
+        loopAnimation: Bool = true,
+        speedCoupledFrames: Bool = false,
+        isUpsideDownNotch: Bool = false,
+        triggersIncomingParcelArc: Bool = false
     ) {
         self.primarySprite = primarySprite
         self.alternateSprite = alternateSprite
+        if let frames, !frames.isEmpty {
+            self.frames = frames
+        } else if let alternateSprite {
+            self.frames = [primarySprite, alternateSprite]
+        } else {
+            self.frames = [primarySprite]
+        }
         self.frameInterval = frameInterval
         self.particle = particle
         self.bubbleKey = bubbleKey
         self.usesRubberArm = usesRubberArm
         self.duration = duration
+        self.loopAnimation = loopAnimation
+        self.speedCoupledFrames = speedCoupledFrames
+        self.isUpsideDownNotch = isUpsideDownNotch
+        self.triggersIncomingParcelArc = triggersIncomingParcelArc
     }
 }
 
