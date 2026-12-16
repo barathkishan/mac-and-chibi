@@ -351,4 +351,182 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         XCTAssertGreaterThan(abs(physics.position.x - startX), 30.0, "Close cursor hover should make Luffy hop back playfully")
         XCTAssertGreaterThan(maxArmLength, 30.0, "After hopping back, rubber tease arm should extend visibly (>= 30pt)")
     }
+
+    // MARK: - v6 Features: Shadow, Window Drag Shake-Off, Rooftop Patrol, Edge Peek, Dodge, Multi-Monitor
+
+    @MainActor
+    func testGroundContactShadowFollowsSurfaceAndHidesOnWallsOrMenuBar() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            playableFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            isMenuBarVisible: true
+        )
+        let world = WorldState(screen: screen)
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 500, y: 40), characterSize: 68)
+
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        XCTAssertEqual(physics.shadowSurfaceY ?? -1, 40.0, accuracy: 0.5)
+
+        physics.step(dt: 1.0 / 60.0, intent: .stealthHide, presentation: IntentPresentation(primarySprite: .idle_sit), world: world)
+        XCTAssertNil(physics.shadowSurfaceY)
+
+        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
+        for _ in 0..<45 {
+            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 500), presentation: hangPres, world: world)
+        }
+        XCTAssertTrue(physics.isMenuBarPlayHanging)
+        XCTAssertNil(physics.shadowSurfaceY, "Shadow should disappear while hanging from menu bar")
+    }
+
+    @MainActor
+    func testWindowDragRidingShakeOffAndRooftopPatrol() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 830),
+            playableFrame: CGRect(x: 0, y: 40, width: 1440, height: 830)
+        )
+        let baseFrame = CGRect(x: 200, y: 200, width: 700, height: 320)
+        let win = WindowInfo(
+            windowID: 88,
+            ownerName: "Notes",
+            appKitFrame: baseFrame,
+            isFrontmost: true,
+            isTopEdgeVisible: true,
+            visibleTopSpanMinX: 216,
+            visibleTopSpanMaxX: 884
+        )
+        let world = WorldState(screen: screen, windows: [win])
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 500, y: 40), characterSize: 68)
+        let perchPres = IntentPresentation(primarySprite: .perch_sit, usesRubberArm: true)
+
+        // Jump onto window top and settle
+        for _ in 0..<50 {
+            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: baseFrame)
+        }
+        XCTAssertEqual(physics.activePerchWindowID, 88)
+        XCTAssertEqual(physics.position.y, baseFrame.maxY, accuracy: 2.0)
+
+        // Check rooftop patrol across long calm window hover (4.8s = 288 frames)
+        let initialPatrolX = physics.position.x
+        var sawPatrol = false
+        for _ in 0..<288 {
+            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: baseFrame)
+            if physics.isRooftopPatrolling {
+                sawPatrol = true
+            }
+        }
+        XCTAssertTrue(sawPatrol || abs(physics.position.x - initialPatrolX) > 10.0, "Companion should stroll along wide visible rooftop")
+
+        // Steady gentle drag -> rides along with window frame
+        let shiftedFrame = baseFrame.offsetBy(dx: 12, dy: 8)
+        let xBeforeDrag = physics.position.x
+        let yBeforeDrag = physics.position.y
+        physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: shiftedFrame)
+        XCTAssertEqual(physics.position.x, xBeforeDrag + 12, accuracy: 2.5)
+        XCTAssertEqual(physics.position.y, yBeforeDrag + 8, accuracy: 2.5)
+        XCTAssertEqual(physics.activePerchWindowID, 88)
+
+        // Rapid back-and-forth window shake -> flings companion off!
+        var live = shiftedFrame
+        let shakeOffsets: [CGFloat] = [-28, 30, -32, 34]
+        for dx in shakeOffsets {
+            live = live.offsetBy(dx: dx, dy: 0)
+            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: live)
+            if physics.isThrown {
+                break
+            }
+        }
+        XCTAssertTrue(physics.isThrown, "Rapidly shaking perched window should fling companion off")
+    }
+
+    @MainActor
+    func testMultiMonitorCrossingAndUnplugRecovery() {
+        let leftScreen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1200, height: 735),
+            playableFrame: CGRect(x: 0, y: 40, width: 1200, height: 735)
+        )
+        let rightScreen = ScreenGeometry(
+            frame: CGRect(x: 1200, y: 0, width: 1200, height: 800),
+            visibleFrame: CGRect(x: 1200, y: 40, width: 1200, height: 735),
+            playableFrame: CGRect(x: 1200, y: 40, width: 1200, height: 735)
+        )
+        let dualWorld = WorldState(screen: leftScreen, allScreens: [leftScreen, rightScreen])
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 1050, y: 40), characterSize: 68)
+        let sprintPres = IntentPresentation(primarySprite: .run_0, speedCoupledFrames: true)
+
+        for _ in 0..<180 {
+            physics.step(dt: 1.0 / 60.0, intent: .sprintTo(x: 1650), presentation: sprintPres, world: dualWorld)
+        }
+        XCTAssertGreaterThan(physics.position.x, 1200, "Companion should walk seamlessly onto secondary right monitor")
+        XCTAssertEqual(physics.activeScreenGeometry.frame, rightScreen.frame)
+
+        // Simulate unplugging right monitor -> recovers cleanly into primary playableFrame
+        let singleWorld = WorldState(screen: leftScreen, allScreens: [leftScreen])
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: singleWorld)
+        XCTAssertLessThanOrEqual(physics.position.x, leftScreen.playableFrame.maxX)
+        XCTAssertEqual(physics.activeScreenGeometry.frame, leftScreen.frame)
+    }
+
+    @MainActor
+    func testWindowEdgePeekCursorDodgeAndEdgeVisibility() {
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 825),
+            playableFrame: CGRect(x: 0, y: 40, width: 1440, height: 825)
+        )
+        let win = WindowInfo(
+            windowID: 77,
+            ownerName: "Safari",
+            appKitFrame: CGRect(x: 300, y: 180, width: 600, height: 460),
+            isFrontmost: true,
+            isTopEdgeVisible: false,
+            isLeftEdgeVisible: true,
+            isRightEdgeVisible: true
+        )
+        let world = WorldState(screen: screen, windows: [win])
+        let physics = PhysicsEngine(initialPosition: CGPoint(x: 600, y: 40), characterSize: 68)
+
+        // Side-edge peek onto right edge of Safari
+        let edgePres = IntentPresentation(primarySprite: .search_hang_0, usesRubberArm: true)
+        for _ in 0..<50 {
+            physics.step(dt: 1.0 / 60.0, intent: .peekFromWindowEdge(win, side: .right), presentation: edgePres, world: world)
+        }
+        XCTAssertTrue(physics.isWindowEdgePeeking)
+        XCTAssertEqual(physics.windowEdgePeekSide, .right)
+        XCTAssertGreaterThan(physics.position.x, win.appKitFrame.maxX - 5)
+
+        // Settle onto floor then test fast cursor dodge
+        for _ in 0..<180 {
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        }
+        let cursorPoint = CGPoint(x: physics.position.x + 12, y: physics.position.y + 30)
+        let xBeforeDodge = physics.position.x
+        let dodgePres = IntentPresentation(primarySprite: .somersault_joy, loopAnimation: false)
+        for _ in 0..<30 {
+            physics.step(dt: 1.0 / 60.0, intent: .dodgeCursor(awayFrom: cursorPoint), presentation: dodgePres, world: world)
+        }
+        XCTAssertTrue(physics.isDodgingCursor)
+        XCTAssertGreaterThan(abs(physics.position.x - xBeforeDodge), 45.0, "Cursor dodge should hop sideways away from incoming cursor")
+
+        // Verify WindowSensor.computeEdgeVisible directly
+        let targetFrame = CGRect(x: 300, y: 180, width: 600, height: 460)
+        XCTAssertTrue(WindowSensor.computeEdgeVisible(
+            edgeX: targetFrame.maxX,
+            minY: targetFrame.minY,
+            maxY: targetFrame.maxY,
+            side: .right,
+            playableFrame: screen.playableFrame,
+            occludingRects: []
+        ))
+        XCTAssertFalse(WindowSensor.computeEdgeVisible(
+            edgeX: targetFrame.maxX,
+            minY: targetFrame.minY,
+            maxY: targetFrame.maxY,
+            side: .right,
+            playableFrame: screen.playableFrame,
+            occludingRects: [CGRect(x: 820, y: 150, width: 200, height: 550)]
+        ))
+    }
 }

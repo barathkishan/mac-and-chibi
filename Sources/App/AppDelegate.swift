@@ -99,6 +99,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.bubbleConfigStore.openUserConfigInDefaultEditor()
         }
 
+        statusBarController.onResetBubblesRequested = { [weak self] in
+            guard let self else { return }
+            self.bubbleConfigStore.resetUserOverridesToDefaults()
+            self.refreshBubbleTextFromStore()
+        }
+
         statusBarController.onToggleHidden = { [weak self] isHidden in
             self?.overlayController.setHiddenByUser(isHidden)
         }

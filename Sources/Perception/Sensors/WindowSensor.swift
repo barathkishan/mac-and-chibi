@@ -10,6 +10,7 @@ import MacAndChibiCore
 internal final class WindowSensor {
     struct Snapshot: Sendable {
         let screen: ScreenGeometry
+        let allScreens: [ScreenGeometry]
         let windows: [WindowInfo]
         let searchBarFrame: CGRect?
         let isFullScreenActive: Bool
@@ -49,7 +50,7 @@ internal final class WindowSensor {
         "com.apple.systemuiserver"
     ]
 
-    private var cachedAXAnchors: (screenFrame: CGRect, batteryX: CGFloat?, wifiX: CGFloat?, sampledAt: Date)?
+    private var cachedAXAnchors: [(screenFrame: CGRect, batteryX: CGFloat?, wifiX: CGFloat?, sampledAt: Date)] = []
 
     init() {}
 
@@ -58,8 +59,10 @@ internal final class WindowSensor {
         let activeScreen = NSScreen.main ?? primaryScreen
 
         guard let screen = activeScreen else {
+            let fallback = ScreenGeometry()
             return Snapshot(
-                screen: ScreenGeometry(),
+                screen: fallback,
+                allScreens: [fallback],
                 windows: [],
                 searchBarFrame: nil,
                 isFullScreenActive: false
@@ -77,13 +80,36 @@ internal final class WindowSensor {
         }
 
         let overlayRawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        let screenGeometry = buildScreenGeometry(
-            for: screen,
-            primaryScreenHeight: primaryScreenHeight,
-            overlayRawList: overlayRawList,
-            appsByPID: appsByPID,
-            now: now
-        )
+        let sortedScreens = NSScreen.screens.sorted {
+            if $0.frame.minX != $1.frame.minX {
+                return $0.frame.minX < $1.frame.minX
+            }
+            return $0.frame.minY < $1.frame.minY
+        }
+
+        var screenPairs: [(nsScreen: NSScreen, geometry: ScreenGeometry)] = []
+        screenPairs.reserveCapacity(sortedScreens.count)
+        for nsScreen in sortedScreens {
+            let geometry = buildScreenGeometry(
+                for: nsScreen,
+                primaryScreenHeight: primaryScreenHeight,
+                overlayRawList: overlayRawList,
+                appsByPID: appsByPID,
+                now: now
+            )
+            screenPairs.append((nsScreen: nsScreen, geometry: geometry))
+        }
+
+        let allScreens = screenPairs.map(\.geometry)
+        let screenGeometry = screenPairs.first(where: { $0.nsScreen === screen })?.geometry
+            ?? screenPairs.first(where: { $0.nsScreen.frame == screen.frame })?.geometry
+            ?? buildScreenGeometry(
+                for: screen,
+                primaryScreenHeight: primaryScreenHeight,
+                overlayRawList: overlayRawList,
+                appsByPID: appsByPID,
+                now: now
+            )
 
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
@@ -136,7 +162,8 @@ internal final class WindowSensor {
 
             // Skip Finder desktop backdrop window if it ever appears at layer 0.
             let isFinder = (bundleID == "com.apple.finder") || (ownerName == "Finder")
-            let windowScreenFrame = (Self.screenContaining(rect: appKitFrame) ?? screen).frame
+            let windowScreen = Self.screenContaining(rect: appKitFrame) ?? screen
+            let windowScreenFrame = windowScreen.frame
             if isFinder && Self.isFinderBackdrop(windowName: windowName, frame: appKitFrame, screenFrame: windowScreenFrame) {
                 continue
             }
@@ -161,9 +188,29 @@ internal final class WindowSensor {
                 isFrontmost = false
             }
 
+            let windowScreenGeo = screenPairs.first(where: { $0.nsScreen === windowScreen })?.geometry
+                ?? screenPairs.first(where: { $0.nsScreen.frame == windowScreenFrame })?.geometry
+                ?? screenGeometry
+
             let visibleSpan = Self.computeVisibleTopSpan(
                 for: appKitFrame,
-                playableFrame: screenGeometry.playableFrame,
+                playableFrame: windowScreenGeo.playableFrame,
+                occludingRects: occludingLayer0Rects
+            )
+            let isLeftEdgeVisible = Self.computeEdgeVisible(
+                edgeX: appKitFrame.minX,
+                minY: appKitFrame.minY,
+                maxY: appKitFrame.maxY,
+                side: .left,
+                playableFrame: windowScreenGeo.playableFrame,
+                occludingRects: occludingLayer0Rects
+            )
+            let isRightEdgeVisible = Self.computeEdgeVisible(
+                edgeX: appKitFrame.maxX,
+                minY: appKitFrame.minY,
+                maxY: appKitFrame.maxY,
+                side: .right,
+                playableFrame: windowScreenGeo.playableFrame,
                 occludingRects: occludingLayer0Rects
             )
 
@@ -176,7 +223,9 @@ internal final class WindowSensor {
                     isFrontmost: isFrontmost,
                     isTopEdgeVisible: visibleSpan != nil,
                     visibleTopSpanMinX: visibleSpan?.lowerBound,
-                    visibleTopSpanMaxX: visibleSpan?.upperBound
+                    visibleTopSpanMaxX: visibleSpan?.upperBound,
+                    isLeftEdgeVisible: isLeftEdgeVisible,
+                    isRightEdgeVisible: isRightEdgeVisible
                 )
             )
 
@@ -198,10 +247,46 @@ internal final class WindowSensor {
 
         return Snapshot(
             screen: screenGeometry,
+            allScreens: allScreens.isEmpty ? [screenGeometry] : allScreens,
             windows: windows,
             searchBarFrame: searchBarFrame,
             isFullScreenActive: isFullScreenActive
         )
+    }
+
+    /// Single-window CoreGraphics bounds lookup for 30 Hz live perched-window tracking.
+    internal static func liveWindowFrame(for windowID: UInt32) -> CGRect? {
+        guard windowID != 0,
+              let primaryScreenHeight = NSScreen.screens.first?.frame.height,
+              let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]]
+        else {
+            return nil
+        }
+
+        for info in rawList {
+            if let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+               number != windowID {
+                continue
+            }
+
+            if let isOnScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue, !isOnScreen {
+                return nil
+            }
+
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+            else {
+                continue
+            }
+
+            let appKitFrame = quartzToAppKit(quartzBounds, primaryScreenHeight: primaryScreenHeight)
+            guard !appKitFrame.isNull && !appKitFrame.isEmpty else {
+                return nil
+            }
+            return appKitFrame
+        }
+
+        return nil
     }
 
     private func buildScreenGeometry(
@@ -398,12 +483,11 @@ internal final class WindowSensor {
 
     private func resolveAXMenuBarAnchors(for screenFrame: CGRect, now: Date) -> (CGFloat?, CGFloat?) {
         guard AXIsProcessTrusted() else {
-            cachedAXAnchors = nil
+            cachedAXAnchors.removeAll()
             return (nil, nil)
         }
 
-        if let cached = cachedAXAnchors,
-           cached.screenFrame == screenFrame,
+        if let cached = cachedAXAnchors.first(where: { $0.screenFrame == screenFrame }),
            now.timeIntervalSince(cached.sampledAt) < 5.0 {
             return (cached.batteryX, cached.wifiX)
         }
@@ -437,7 +521,8 @@ internal final class WindowSensor {
             }
         }
 
-        cachedAXAnchors = (screenFrame, foundBatteryX, foundWifiX, now)
+        cachedAXAnchors.removeAll { $0.screenFrame == screenFrame || now.timeIntervalSince($0.sampledAt) >= 30.0 }
+        cachedAXAnchors.append((screenFrame, foundBatteryX, foundWifiX, now))
         return (foundBatteryX, foundWifiX)
     }
 
@@ -703,25 +788,7 @@ internal final class WindowSensor {
                 continue
             }
 
-            let cutMin = occ.minX - 6
-            let cutMax = occ.maxX + 6
-            var nextIntervals: [(CGFloat, CGFloat)] = []
-            nextIntervals.reserveCapacity(visibleIntervals.count + 1)
-
-            for (intervalMin, intervalMax) in visibleIntervals {
-                if cutMax <= intervalMin || cutMin >= intervalMax {
-                    nextIntervals.append((intervalMin, intervalMax))
-                    continue
-                }
-                if cutMin > intervalMin {
-                    nextIntervals.append((intervalMin, cutMin))
-                }
-                if cutMax < intervalMax {
-                    nextIntervals.append((cutMax, intervalMax))
-                }
-            }
-
-            visibleIntervals = nextIntervals
+            visibleIntervals = subtractInterval(occ.minX - 6, occ.maxX + 6, from: visibleIntervals)
             if visibleIntervals.isEmpty {
                 return nil
             }
@@ -733,6 +800,63 @@ internal final class WindowSensor {
             return nil
         }
         return best.0...best.1
+    }
+
+    /// Checks whether a window's left or right vertical edge has enough unoccluded clearance
+    /// within `playableFrame` for side-edge climbing or hanging.
+    internal static func computeEdgeVisible(
+        edgeX: CGFloat,
+        minY: CGFloat,
+        maxY: CGFloat,
+        side: ScreenSide,
+        playableFrame: CGRect,
+        occludingRects: [CGRect]
+    ) -> Bool {
+        let clearance = side == .left ? (edgeX - playableFrame.minX) : (playableFrame.maxX - edgeX)
+        guard clearance >= 52 else { return false }
+
+        let startY = max(minY + 24, playableFrame.minY + 24)
+        let endY = min(maxY - 24, playableFrame.maxY - 24)
+        guard endY - startY >= 90 else { return false }
+
+        var visibleVertical: [(CGFloat, CGFloat)] = [(startY, endY)]
+
+        for occ in occludingRects {
+            guard occ.minX <= edgeX + 28 && occ.maxX >= edgeX - 28 else {
+                continue
+            }
+
+            visibleVertical = subtractInterval(occ.minY - 6, occ.maxY + 6, from: visibleVertical)
+            if visibleVertical.isEmpty {
+                return false
+            }
+        }
+
+        return visibleVertical.contains { ($0.1 - $0.0) >= 90 }
+    }
+
+    private static func subtractInterval(
+        _ cutMin: CGFloat,
+        _ cutMax: CGFloat,
+        from intervals: [(CGFloat, CGFloat)]
+    ) -> [(CGFloat, CGFloat)] {
+        var nextIntervals: [(CGFloat, CGFloat)] = []
+        nextIntervals.reserveCapacity(intervals.count + 1)
+
+        for (intervalMin, intervalMax) in intervals {
+            if cutMax <= intervalMin || cutMin >= intervalMax {
+                nextIntervals.append((intervalMin, intervalMax))
+                continue
+            }
+            if cutMin > intervalMin {
+                nextIntervals.append((intervalMin, cutMin))
+            }
+            if cutMax < intervalMax {
+                nextIntervals.append((cutMax, intervalMax))
+            }
+        }
+
+        return nextIntervals
     }
 
     private static func quartzToAppKit(_ quartzRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {

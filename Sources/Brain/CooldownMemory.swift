@@ -40,6 +40,7 @@ public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case suggestBreak
     case sleepyNightMood
     case peekFromNotch
+    case peekFromWindowEdge
     case remoteClipboardCaught
     case perchOnSearchBar
     case reactVolumeLoud
@@ -50,6 +51,7 @@ public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case photobombPose
     case reactCapsLockYelling
     case teaseCursor
+    case dodgeCursor
     case clipboardCaught
     case doubleClickReact
     case dangling
@@ -94,6 +96,7 @@ public extension CompanionIntent {
         case .suggestBreak: return .suggestBreak
         case .sleepyNightMood: return .sleepyNightMood
         case .peekFromNotch: return .peekFromNotch
+        case .peekFromWindowEdge: return .peekFromWindowEdge
         case .remoteClipboardCaught: return .remoteClipboardCaught
         case .perchOnSearchBar: return .perchOnSearchBar
         case .reactVolumeLoud: return .reactVolumeLoud
@@ -104,6 +107,7 @@ public extension CompanionIntent {
         case .photobombPose: return .photobombPose
         case .reactCapsLockYelling: return .reactCapsLockYelling
         case .teaseCursor: return .teaseCursor
+        case .dodgeCursor: return .dodgeCursor
         case .clipboardCaught: return .clipboardCaught
         case .doubleClickReact: return .doubleClickReact
         case .dangling: return .dangling

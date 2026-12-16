@@ -1106,11 +1106,86 @@ final class BrainTests: XCTestCase {
         for sec in stride(from: 0.0, through: 15.0, by: 1.0) {
             let intent = brain.tick(world: world, now: t(sec))
             switch intent {
-            case .wallJumpBounce, .wallClimb, .wallCling, .menuBarHangPlay, .peekFromNotch, .perchOnWindow:
+            case .wallJumpBounce, .wallClimb, .wallCling, .menuBarHangPlay, .peekFromNotch, .perchOnWindow, .peekFromWindowEdge:
                 XCTFail("While user is hovering nearby, companion must not leap away to \(intent)")
             default:
                 break
             }
         }
+    }
+
+    func testFastCursorApproachTriggersDodgeCursorWithCooldown() {
+        let brain = makeBrain(
+            weights: PersonalityWeights(playfulnessBias: 1.65, impulsivenessBias: 1.5),
+            drives: BrainDrives(energy: 0.9, curiosity: 0.7, playfulness: 0.8, focusRespect: 0.1, sleepiness: 0.1),
+            seed: 42
+        )
+        let world = WorldState(mouseLocation: CGPoint(x: 420, y: 120))
+
+        let dodge = brain.notifyUserInteraction(.userCursorApproachedFast, world: world, now: t(0))
+        XCTAssertEqual(dodge, .dodgeCursor(awayFrom: CGPoint(x: 420, y: 120)))
+        XCTAssertEqual(brain.tick(world: world, now: t(0.5)), .dodgeCursor(awayFrom: CGPoint(x: 420, y: 120)))
+
+        // Expires after 0.95s and stays suppressed within 5.5s cooldown
+        XCTAssertNotEqual(brain.tick(world: world, now: t(1.1)), .dodgeCursor(awayFrom: CGPoint(x: 420, y: 120)))
+        XCTAssertNil(brain.notifyUserInteraction(.userCursorApproachedFast, world: world, now: t(3.0)))
+
+        // Ready again after 5.5s cooldown
+        XCTAssertEqual(
+            brain.notifyUserInteraction(.userCursorApproachedFast, world: world, now: t(6.0)),
+            .dodgeCursor(awayFrom: CGPoint(x: 420, y: 120))
+        )
+    }
+
+    func testWindowEdgePeekAndMultiMonitorRoaming() {
+        let primary = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 825),
+            playableFrame: CGRect(x: 0, y: 40, width: 1440, height: 825)
+        )
+        let secondary = ScreenGeometry(
+            frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1440, y: 40, width: 1920, height: 1015),
+            playableFrame: CGRect(x: 1440, y: 40, width: 1920, height: 1015)
+        )
+        let edgeWindow = WindowInfo(
+            windowID: 501,
+            ownerName: "Notes",
+            appKitFrame: CGRect(x: 240, y: 180, width: 520, height: 420),
+            isFrontmost: true,
+            isTopEdgeVisible: false,
+            isLeftEdgeVisible: true,
+            isRightEdgeVisible: true
+        )
+        let world = WorldState(
+            screen: primary,
+            allScreens: [primary, secondary],
+            windows: [edgeWindow]
+        )
+
+        let brain = makeBrain(
+            weights: PersonalityWeights(curiosityBias: 2.0, playfulnessBias: 1.5, acrobaticsBias: 1.5, impulsivenessBias: 1.5),
+            drives: BrainDrives(energy: 0.9, curiosity: 0.9, playfulness: 0.85, focusRespect: 0.05, sleepiness: 0.05),
+            seed: 515
+        )
+
+        var sawEdgePeek = false
+        var sawSecondaryScreenTarget = false
+        for sec in stride(from: 0.0, through: 700.0, by: 2.5) {
+            let intent = brain.tick(world: world, now: t(sec))
+            switch intent {
+            case .peekFromWindowEdge(let win, _):
+                XCTAssertEqual(win.windowID, edgeWindow.windowID)
+                sawEdgePeek = true
+            case .walkTo(let x), .strollTo(let x), .sprintTo(let x), .rubberBounceHop(let x):
+                if x > primary.frame.maxX {
+                    sawSecondaryScreenTarget = true
+                }
+            default:
+                break
+            }
+        }
+        XCTAssertTrue(sawEdgePeek, "Brain should select .peekFromWindowEdge for windows with visible side edges")
+        XCTAssertTrue(sawSecondaryScreenTarget, "Brain should roam onto connected secondary monitors")
     }
 }

@@ -30,11 +30,13 @@ public final class UtilityCompanionBrain: CompanionBrain {
     private var pendingChain: [CompanionIntent] = []
     private var consecutiveFloorActions: Int = 0
     private var lastWallSide: ScreenSide?
+    private var lastPeekSide: ScreenSide?
     private var rng: SeededPRNG
 
     private static let verticalCategories: Set<BehaviorCategory> = [
         .wallClimb, .wallJumpBounce, .wallCling,
-        .menuBarHangPlay, .perchOnWindow, .peekFromNotch
+        .menuBarHangPlay, .perchOnWindow, .peekFromNotch,
+        .peekFromWindowEdge
     ]
 
     private static let floorCategories: Set<BehaviorCategory> = [
@@ -193,6 +195,13 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 duration: Constants.teaseCursorDuration
             )
             memory.recordFired(.teaseCursor, cooldown: Constants.teaseCursorCooldown, at: now)
+            return intent
+
+        case .userCursorApproachedFast:
+            guard let intent = tryTriggerDodgeCursor(world: world, now: now) else {
+                return nil
+            }
+            drives.applyEvents([event], weights: characterWeights)
             return intent
 
         default:
@@ -368,6 +377,9 @@ public final class UtilityCompanionBrain: CompanionBrain {
                     }
                 }
 
+            case .userCursorApproachedFast:
+                _ = tryTriggerDodgeCursor(world: world, now: now)
+
             // Tier 2 Discrete Mac Events & Celebrations
             case .remoteClipboardSynced:
                 triggerTier2Event(
@@ -480,6 +492,33 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 )
             }
         }
+    }
+
+    private func tryTriggerDodgeCursor(world: WorldState, now: Date) -> CompanionIntent? {
+        guard !world.isScreenSharingActive && !world.isFullScreenActive && !world.isDeepWorkTyping else {
+            return nil
+        }
+        guard !isDragging && !isThrown else { return nil }
+        guard !memory.isOnCooldown(.dodgeCursor, at: now) else { return nil }
+        if let currentTier1 = memory.tier1Override, currentTier1.isActive(at: now) {
+            return nil
+        }
+        let isPlayfulMood = currentMood == .playful
+            || currentMood == .energetic
+            || currentMood == .adventurous
+        guard isPlayfulMood || drives.playfulness >= 0.45 else {
+            return nil
+        }
+        activeAutonomousDwell = nil
+        pendingChain.removeAll()
+        let intent = CompanionIntent.dodgeCursor(awayFrom: world.mouseLocation)
+        memory.tier1Override = TimedIntentOverride(
+            intent: intent,
+            startedAt: now,
+            duration: Constants.dodgeCursorDuration
+        )
+        memory.recordFired(.dodgeCursor, cooldown: Constants.dodgeCursorCooldown, at: now)
+        return intent
     }
 
     private func triggerTier2Event(
@@ -785,6 +824,11 @@ public final class UtilityCompanionBrain: CompanionBrain {
         case .peekFromNotch:
             memory.recordFired(.peekFromNotch, cooldown: Constants.notchPeekCooldown, at: now)
             memory.recordAutonomousChoice(.peekFromNotch)
+        case .peekFromWindowEdge(let window, let side):
+            lastPeekSide = side
+            memory.recordWindowPerch(windowID: window.windowID, at: now)
+            memory.recordFired(.peekFromWindowEdge, cooldown: Constants.peekFromWindowEdgeCooldown, at: now)
+            memory.recordAutonomousChoice(.peekFromWindowEdge)
         default:
             memory.recordAutonomousChoice(category)
         }
@@ -841,7 +885,11 @@ public final class UtilityCompanionBrain: CompanionBrain {
         let playable = world.screen.playableFrame
         switch chosen {
         case .wallClimb(let side):
-            if world.screen.isMenuBarVisible,
+            if !memory.isOnCooldown(.peekFromWindowEdge, at: now),
+               let peekCandidate = pickPeekEdgeCandidate(in: world, at: now),
+               randomDouble(in: 0.0...1.0) < 0.25 {
+                pendingChain.append(.peekFromWindowEdge(peekCandidate.window, side: peekCandidate.side))
+            } else if world.screen.isMenuBarVisible,
                playable.width >= 260.0,
                !memory.isOnCooldown(.menuBarHangPlay, at: now),
                let sideHangX = pickClearMenuBarHangX(in: world.screen, near: side) {
@@ -850,6 +898,9 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 pendingChain.append(.peekFromNotch)
             } else if let win = suitablePerchWindows(in: world).first {
                 pendingChain.append(.perchOnWindow(win))
+            } else if !memory.isOnCooldown(.peekFromWindowEdge, at: now),
+                      let peekCandidate = pickPeekEdgeCandidate(in: world, at: now) {
+                pendingChain.append(.peekFromWindowEdge(peekCandidate.window, side: peekCandidate.side))
             }
 
         case .wallJumpBounce(let side):
@@ -881,11 +932,20 @@ public final class UtilityCompanionBrain: CompanionBrain {
 
         case .perchOnWindow(let winA):
             let others = suitablePerchWindows(in: world).filter { $0.windowID != winA.windowID }
+            let peekCandidate = !memory.isOnCooldown(.peekFromWindowEdge, at: now)
+                ? pickPeekEdgeCandidate(in: world, at: now)
+                : nil
             if let winB = others.min(by: {
                 memory.windowRecencyPenalty(for: $0.windowID, at: now)
                     < memory.windowRecencyPenalty(for: $1.windowID, at: now)
             }) {
-                pendingChain.append(.perchOnWindow(winB))
+                if let peek = peekCandidate, randomDouble(in: 0.0...1.0) < 0.35 {
+                    pendingChain.append(.peekFromWindowEdge(peek.window, side: peek.side))
+                } else {
+                    pendingChain.append(.perchOnWindow(winB))
+                }
+            } else if let peek = peekCandidate {
+                pendingChain.append(.peekFromWindowEdge(peek.window, side: peek.side))
             }
 
         default:
@@ -899,20 +959,28 @@ public final class UtilityCompanionBrain: CompanionBrain {
             let eligible = suitablePerchWindows(in: world)
             return eligible.first { $0.windowID == trackedWindow.windowID }.map { .perchOnWindow($0) }
 
+        case .peekFromWindowEdge(let trackedWindow, let side):
+            guard let live = suitablePeekEdgeWindows(in: world).first(where: { $0.windowID == trackedWindow.windowID }) else {
+                return nil
+            }
+            let edgeVisible = (side == .left) ? live.isLeftEdgeVisible : live.isRightEdgeVisible
+            guard edgeVisible else { return nil }
+            return .peekFromWindowEdge(live, side: side)
+
         case .peekFromNotch:
             return world.screen.notchRect != nil ? .peekFromNotch : nil
 
         case .walkTo(let x):
-            return .walkTo(x: clampWalkX(x, inside: world.screen.playableFrame))
+            return .walkTo(x: clampWalkX(x, in: world))
 
         case .strollTo(let x):
-            return .strollTo(x: clampWalkX(x, inside: world.screen.playableFrame))
+            return .strollTo(x: clampWalkX(x, in: world))
 
         case .sprintTo(let x):
-            return .sprintTo(x: clampWalkX(x, inside: world.screen.playableFrame))
+            return .sprintTo(x: clampWalkX(x, in: world))
 
         case .rubberBounceHop(let targetX):
-            return .rubberBounceHop(targetX: clampWalkX(targetX, inside: world.screen.playableFrame))
+            return .rubberBounceHop(targetX: clampWalkX(targetX, in: world))
 
         case .menuBarHangPlay(let x):
             guard world.screen.isMenuBarVisible else { return nil }
@@ -954,10 +1022,10 @@ public final class UtilityCompanionBrain: CompanionBrain {
             - idleRepetition
         candidates.append((.idleSit, idleScore))
 
-        // 2 & 3. Stroll and sprint across playableFrame
+        // 2 & 3. Stroll and sprint across playableFrame (or secondary monitors)
         let playable = world.screen.playableFrame
         if playable.width >= 80.0 {
-            let strollX = pickWalkTargetX(in: playable)
+            let strollX = pickTargetX(in: world)
             let strollScore = 0.28
                 + drives.energy * 0.20
                 + drives.curiosity * 0.18 * curiosityBias
@@ -968,7 +1036,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 - memory.repetitionPenalty(for: .strollTo)
             candidates.append((.strollTo(x: strollX), strollScore))
 
-            let sprintX = pickWalkTargetX(in: playable)
+            let sprintX = pickTargetX(in: world)
             let sprintScore = 0.24
                 + drives.energy * 0.32
                 + drives.playfulness * 0.26 * playfulnessBias
@@ -980,9 +1048,9 @@ public final class UtilityCompanionBrain: CompanionBrain {
             candidates.append((.sprintTo(x: sprintX), sprintScore))
         }
 
-        // 4. Energetic bouncing hops across playableFrame
+        // 4. Energetic bouncing hops across playableFrame (or secondary monitors)
         if playable.width >= 140.0 {
-            let hopX = pickWalkTargetX(in: playable)
+            let hopX = pickTargetX(in: world)
             let hopScore = 0.24
                 + drives.energy * 0.28
                 + drives.playfulness * 0.24 * playfulnessBias
@@ -1109,6 +1177,19 @@ public final class UtilityCompanionBrain: CompanionBrain {
             candidates.append((.perchOnWindow(targetWindow), perchScore))
         }
 
+        // 9b. Peek from a visible left/right edge of an eligible window
+        if !memory.isOnCooldown(.peekFromWindowEdge, at: now),
+           let peek = pickPeekEdgeCandidate(in: world, at: now) {
+            let peekScore = 0.22
+                + drives.curiosity * 0.30 * curiosityBias
+                + drives.playfulness * 0.16 * playfulnessBias
+                + 0.10 * min(acrobaticsBias, 2.0)
+                + verticalBoost
+                + moodBias(for: .peekFromWindowEdge)
+                - memory.repetitionPenalty(for: .peekFromWindowEdge)
+            candidates.append((.peekFromWindowEdge(peek.window, side: peek.side), peekScore))
+        }
+
         // 10. Peek from display notch if present & off cooldown
         if world.screen.notchRect != nil && !memory.isOnCooldown(.peekFromNotch, at: now) {
             let notchScore = 0.26
@@ -1172,14 +1253,19 @@ public final class UtilityCompanionBrain: CompanionBrain {
         return candidates[candidates.count - 1].intent
     }
 
+    private func playableFrame(forWindow window: WindowInfo, in world: WorldState) -> CGRect {
+        let mid = CGPoint(x: window.appKitFrame.midX, y: window.appKitFrame.midY)
+        return world.allScreens.first { $0.frame.contains(mid) }?.playableFrame ?? world.screen.playableFrame
+    }
+
     private func suitablePerchWindows(in world: WorldState) -> [WindowInfo] {
-        let pf = world.screen.playableFrame
         let eligible = world.windows.filter { window in
             guard window.isTopEdgeVisible else { return false }
             let frame = window.appKitFrame
             guard frame.width >= 260.0, frame.height >= 140.0 else {
                 return false
             }
+            let pf = playableFrame(forWindow: window, in: world)
             guard frame.maxY <= pf.maxY - 44.0, frame.maxY >= pf.minY + 60.0 else {
                 return false
             }
@@ -1194,6 +1280,56 @@ public final class UtilityCompanionBrain: CompanionBrain {
         let frontmost = eligible.filter { $0.isFrontmost }
         let others = eligible.filter { !$0.isFrontmost }
         return frontmost + others
+    }
+
+    private func suitablePeekEdgeWindows(in world: WorldState) -> [WindowInfo] {
+        let eligible = world.windows.filter { window in
+            guard window.isLeftEdgeVisible || window.isRightEdgeVisible else {
+                return false
+            }
+            let frame = window.appKitFrame
+            guard frame.width >= 260.0, frame.height >= 180.0 else {
+                return false
+            }
+            let pf = playableFrame(forWindow: window, in: world)
+            return frame.maxY >= pf.minY + 120.0
+        }
+        let frontmost = eligible.filter { $0.isFrontmost }
+        let others = eligible.filter { !$0.isFrontmost }
+        return frontmost + others
+    }
+
+    private func pickPeekEdgeCandidate(
+        in world: WorldState,
+        at now: Date
+    ) -> (window: WindowInfo, side: ScreenSide)? {
+        let eligible = suitablePeekEdgeWindows(in: world)
+        guard let targetWindow = eligible.min(by: { lhs, rhs in
+            memory.windowRecencyPenalty(for: lhs.windowID, at: now)
+                < memory.windowRecencyPenalty(for: rhs.windowID, at: now)
+        }) else {
+            return nil
+        }
+        guard let side = pickVisibleSide(for: targetWindow) else {
+            return nil
+        }
+        return (targetWindow, side)
+    }
+
+    private func pickVisibleSide(for window: WindowInfo) -> ScreenSide? {
+        switch (window.isLeftEdgeVisible, window.isRightEdgeVisible) {
+        case (true, true):
+            if let lastPeekSide {
+                return lastPeekSide == .left ? .right : .left
+            }
+            return (rng.next() & 1) == 0 ? .left : .right
+        case (true, false):
+            return .left
+        case (false, true):
+            return .right
+        case (false, false):
+            return nil
+        }
     }
 
     private func refreshThrownTimeout(at now: Date) {
@@ -1229,9 +1365,11 @@ public final class UtilityCompanionBrain: CompanionBrain {
         case (.energetic, .wallClimb): return 0.10
         case (.energetic, .strollTo): return 0.06
         case (.energetic, .perchOnWindow): return 0.04
+        case (.energetic, .peekFromWindowEdge): return 0.04
         case (.energetic, .idleSit): return -0.06
 
         case (.curious, .perchOnWindow): return 0.14
+        case (.curious, .peekFromWindowEdge): return 0.14
         case (.curious, .peekFromNotch): return 0.14
         case (.curious, .wallClimb): return 0.14
         case (.curious, .wallCling): return 0.12
@@ -1243,6 +1381,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         case (.playful, .rubberBounceHop): return 0.12
         case (.playful, .menuBarHangPlay): return 0.10
         case (.playful, .playfulStretch): return 0.10
+        case (.playful, .peekFromWindowEdge): return 0.10
         case (.playful, .sprintTo): return 0.08
         case (.playful, .wallJumpBounce): return 0.08
         case (.playful, .wallClimb): return 0.08
@@ -1255,6 +1394,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         case (.adventurous, .wallCling): return 0.14
         case (.adventurous, .rubberBounceHop): return 0.12
         case (.adventurous, .perchOnWindow): return 0.10
+        case (.adventurous, .peekFromWindowEdge): return 0.10
         case (.adventurous, .peekFromNotch): return 0.08
         case (.adventurous, .playfulStretch): return 0.05
         case (.adventurous, .idleSit): return -0.08
@@ -1263,6 +1403,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         case (.chill, .playfulStretch): return 0.08
         case (.chill, .idleSit): return 0.08
         case (.chill, .playfulEmote): return 0.04
+        case (.chill, .peekFromWindowEdge): return -0.04
         case (.chill, .sprintTo): return -0.08
         case (.chill, .wallJumpBounce): return -0.06
         case (.chill, .wallClimb): return -0.06
@@ -1334,6 +1475,38 @@ public final class UtilityCompanionBrain: CompanionBrain {
         return CGFloat(randomDouble(in: Double(samplingRange.lowerBound)...Double(samplingRange.upperBound)))
     }
 
+    private func pickTargetX(in world: WorldState) -> CGFloat {
+        if world.allScreens.count > 1 {
+            let usableScreens = world.allScreens.filter { $0.playableFrame.width >= 120.0 }
+            let secondaryScreens = usableScreens.filter { $0.frame != world.screen.frame }
+            if !secondaryScreens.isEmpty, randomDouble(in: 0.0...1.0) < 0.35 {
+                let idx = Int(rng.next() % UInt64(secondaryScreens.count))
+                return pickWalkTargetX(in: secondaryScreens[idx].playableFrame)
+            }
+        }
+        return pickWalkTargetX(in: world.screen.playableFrame)
+    }
+
+    private func clampWalkX(_ x: CGFloat, in world: WorldState) -> CGFloat {
+        let screens = world.allScreens.isEmpty ? [world.screen] : world.allScreens
+        let targetScreen: ScreenGeometry
+        if let containing = screens.first(where: { x >= $0.playableFrame.minX && x <= $0.playableFrame.maxX }) {
+            targetScreen = containing
+        } else {
+            targetScreen = screens.min(by: { lhs, rhs in
+                horizontalDistance(from: x, to: lhs.playableFrame)
+                    < horizontalDistance(from: x, to: rhs.playableFrame)
+            }) ?? world.screen
+        }
+        return clampWalkX(x, inside: targetScreen.playableFrame)
+    }
+
+    private func horizontalDistance(from x: CGFloat, to rect: CGRect) -> CGFloat {
+        if x < rect.minX { return rect.minX - x }
+        if x > rect.maxX { return x - rect.maxX }
+        return 0.0
+    }
+
     private func pickWalkTargetX(in playableFrame: CGRect) -> CGFloat {
         let padding = min(40.0, max(0.0, playableFrame.width * 0.1))
         let minX = playableFrame.minX + padding
@@ -1396,6 +1569,8 @@ public final class UtilityCompanionBrain: CompanionBrain {
             raw = randomDouble(in: 3.5...6.5)
         case .perchOnWindow:
             raw = randomDouble(in: 5.0...9.5)
+        case .peekFromWindowEdge:
+            return randomDouble(in: 3.2...5.2)
         case .peekFromNotch:
             raw = randomDouble(in: 3.5...6.5)
         case .nap:
@@ -1424,6 +1599,8 @@ public final class UtilityCompanionBrain: CompanionBrain {
         static let doubleClickDuration: TimeInterval = 2.0
         static let teaseCursorDuration: TimeInterval = 1.8
         static let teaseCursorCooldown: TimeInterval = 4.5
+        static let dodgeCursorDuration: TimeInterval = 0.95
+        static let dodgeCursorCooldown: TimeInterval = 5.5
 
         static let remoteClipboardDuration: TimeInterval = 2.6
         static let photobombDuration: TimeInterval = 2.2
@@ -1455,6 +1632,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
         static let sleepyNightCooldown: TimeInterval = 1200.0
 
         static let notchPeekCooldown: TimeInterval = 14.0
+        static let peekFromWindowEdgeCooldown: TimeInterval = 14.0
         static let wallJumpBounceCooldown: TimeInterval = 6.0
         static let wallClimbCooldown: TimeInterval = 7.0
         static let wallClingCooldown: TimeInterval = 9.0

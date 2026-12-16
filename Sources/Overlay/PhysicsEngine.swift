@@ -65,6 +65,15 @@ public final class PhysicsEngine {
     public private(set) var isRubberHopAirborne: Bool = false
     public private(set) var isPlayfulStretching: Bool = false
 
+    // Multi-monitor, ground shadow & v6 interaction state
+    public private(set) var activeScreenGeometry: ScreenGeometry = ScreenGeometry()
+    public private(set) var shadowSurfaceY: CGFloat? = nil
+    public private(set) var isRooftopPatrolling: Bool = false
+    public private(set) var isWindowEdgePeeking: Bool = false
+    public private(set) var windowEdgePeekSide: ScreenSide? = nil
+    public private(set) var isDodgingCursor: Bool = false
+    public private(set) var isWindowDragRiding: Bool = false
+
     // Procedural animation & v2 physics state
     public private(set) var scaleX: CGFloat = 1.0
     public private(set) var scaleY: CGFloat = 1.0
@@ -179,6 +188,21 @@ public final class PhysicsEngine {
     private var teaseBackHopStart: CGPoint = .zero
     private var teaseBackHopTargetX: CGFloat = 0
 
+    // Window-drag riding & shake-off state
+    private var lastTrackedWindowID: UInt32?
+    private var lastTrackedWindowFrame: CGRect?
+    private var lastWindowDragDirX: CGFloat = 0
+    private var windowShakeReversals: Int = 0
+    private var windowShakeDecayTimer: TimeInterval = 0
+
+    // Rooftop patrol state
+    private var perchHasArrived: Bool = false
+    private var perchPatrolWaitRemaining: TimeInterval = 2.6
+    private var perchPatrolTargetX: CGFloat?
+
+    // Cursor dodge state
+    private var dodgeCursorTargetX: CGFloat?
+
     // Tuning constants
     private static let minSize: CGFloat = 48
     private static let maxSize: CGFloat = 128
@@ -246,6 +270,14 @@ public final class PhysicsEngine {
         notchPhaseElapsed = 0
         opacity = 1.0
         activePerchWindowID = nil
+        lastTrackedWindowID = nil
+        lastTrackedWindowFrame = nil
+        lastWindowDragDirX = 0
+        windowShakeReversals = 0
+        windowShakeDecayTimer = 0
+        perchHasArrived = false
+        perchPatrolTargetX = nil
+        dodgeCursorTargetX = nil
         rubberArmStart = nil
         rubberArmEnd = nil
         slingshotArmRemaining = 0
@@ -294,10 +326,12 @@ public final class PhysicsEngine {
     }
 
     public func endDrag(at point: CGPoint, releaseVelocity: CGVector, world: WorldState) {
-        let playable = world.screen.playableFrame
+        let targetScreen = activeScreen(for: point, in: world)
+        let span = horizontalSpan(for: point, in: world)
+        let playable = targetScreen.playableFrame
         let halfW = characterSize * 0.5
-        let minX = playable.minX + halfW
-        let maxX = playable.maxX - halfW
+        let minX = span.minX + halfW
+        let maxX = span.maxX - halfW
         let safeX = point.x.isFinite ? point.x : position.x
         let safeY = point.y.isFinite ? point.y : position.y
         let clampedX = minX <= maxX ? min(max(safeX, minX), maxX) : playable.midX
@@ -305,6 +339,7 @@ public final class PhysicsEngine {
         let clampedY = min(max(safeY, playable.minY), maxY)
 
         position = CGPoint(x: clampedX, y: clampedY)
+        activeScreenGeometry = activeScreen(for: position, in: world)
         let rawVX = releaseVelocity.dx.isFinite ? releaseVelocity.dx : 0
         let rawVY = releaseVelocity.dy.isFinite ? releaseVelocity.dy : 0
         let vx = min(max(rawVX, -Self.maxThrowVelocity), Self.maxThrowVelocity)
@@ -335,9 +370,18 @@ public final class PhysicsEngine {
         notchPhase = .none
         notchPhaseElapsed = 0
         activePerchWindowID = nil
+        lastTrackedWindowID = nil
+        lastTrackedWindowFrame = nil
+        lastWindowDragDirX = 0
+        windowShakeReversals = 0
+        windowShakeDecayTimer = 0
+        perchHasArrived = false
+        perchPatrolTargetX = nil
+        dodgeCursorTargetX = nil
         teaseBackHopActive = false
         teaseBackHopLanded = false
         resetPoseFlags()
+        updateShadowSurfaceY(intent: lastIntent ?? .idleSit, world: world)
     }
 
     // MARK: - Simulation Step
@@ -348,7 +392,8 @@ public final class PhysicsEngine {
         presentation: IntentPresentation,
         world: WorldState,
         traversalStyle: TraversalStyle = .rubberSlingshot,
-        liveMouseLocation: CGPoint? = nil
+        liveMouseLocation: CGPoint? = nil,
+        livePerchedWindowFrame: CGRect? = nil
     ) {
         let dt = rawDT.isFinite ? min(max(rawDT, 0), 0.05) : 0
         let screen = world.screen
@@ -357,6 +402,18 @@ public final class PhysicsEngine {
         if !hasInitializedPosition {
             position = CGPoint(x: playable.midX, y: playable.minY)
             hasInitializedPosition = true
+        }
+
+        recoverFromUnpluggedScreenIfNeeded(intent: intent, world: world)
+        activeScreenGeometry = activeScreen(for: position, in: world)
+
+        defer {
+            activeScreenGeometry = activeScreen(for: position, in: world)
+            updateShadowSurfaceY(
+                intent: intent,
+                world: world,
+                livePerchedWindowFrame: livePerchedWindowFrame
+            )
         }
 
         if wallBonkRemaining > 0 {
@@ -402,7 +459,17 @@ public final class PhysicsEngine {
         )
         intentElapsed += dt
 
-        // Active throw trajectory takes priority until Luffy settles on a surface.
+        if !isThrown && !isHiddenOffscreen && intent != .stealthHide && intent != .fleeOffscreen {
+            updateWindowDragRiding(
+                dt: dt,
+                world: world,
+                livePerchedWindowFrame: livePerchedWindowFrame
+            )
+        } else {
+            isWindowDragRiding = false
+        }
+
+        // Active throw trajectory takes priority until the character settles on a surface.
         if isThrown && intent != .stealthHide && intent != .fleeOffscreen {
             opacity = 1.0
             isHiddenOffscreen = false
@@ -481,11 +548,30 @@ public final class PhysicsEngine {
                 dt: dt,
                 targetWindow: targetWindow,
                 world: world,
-                traversalStyle: traversalStyle
+                traversalStyle: traversalStyle,
+                livePerchedWindowFrame: livePerchedWindowFrame
             ) {
                 return
             }
             // Target window vanished or became occluded — fall straight down below.
+
+        case .peekFromWindowEdge(let window, let side):
+            isFollowingCursor = false
+            notchPhase = .none
+            stepWindowEdgePeek(
+                dt: dt,
+                window: window,
+                side: side,
+                world: world,
+                traversalStyle: traversalStyle
+            )
+            return
+
+        case .dodgeCursor(let awayFrom):
+            isFollowingCursor = false
+            notchPhase = .none
+            stepDodgeCursor(dt: dt, awayFrom: awayFrom, world: world)
+            return
 
         case .wallJumpBounce(let side):
             isFollowingCursor = false
@@ -588,7 +674,7 @@ public final class PhysicsEngine {
                 } else if isFalling {
                     stepGravityDrop(dt: dt, world: world, allowWindowPerch: true)
                 } else {
-                    keepGroundedOrOnPerch(dt: dt, world: world)
+                    keepGroundedOrOnPerch(dt: dt, world: world, livePerchedWindowFrame: livePerchedWindowFrame)
                 }
             }
             let effectiveMouse = liveMouseLocation ?? world.mouseLocation
@@ -635,7 +721,7 @@ public final class PhysicsEngine {
         } else if isFalling {
             stepGravityDrop(dt: dt, world: world, allowWindowPerch: allowWindowPerch)
         } else {
-            keepGroundedOrOnPerch(dt: dt, world: world)
+            keepGroundedOrOnPerch(dt: dt, world: world, livePerchedWindowFrame: livePerchedWindowFrame)
         }
 
         // True 60 FPS cursor awareness & following during idle sit or playful emote
@@ -659,7 +745,9 @@ public final class PhysicsEngine {
         let isBrakingAttentionIdle = isCursorAttentionBraking
             && (intent == .idleSit || intent == .playfulEmote)
             && !isFalling
-        if isBrakingAttentionIdle {
+        if isWindowDragRiding {
+            stepScaleSpring(dt: dt, targetX: 1.07, targetY: 0.93)
+        } else if isBrakingAttentionIdle {
             let shouldBreathe = !isMoving && !isLandingSquash && wallBonkRemaining <= 0
             resetScaleOnly(dt: dt, applyBreathing: shouldBreathe)
         } else if !(isFollowingCursor && isMoving) && !(isStraightFall && isFalling) {
@@ -681,14 +769,18 @@ public final class PhysicsEngine {
         lastIntent = intent
         intentElapsed = 0
 
-        let screen = world.screen
-        let playable = screen.playableFrame
+        let localScreen = activeScreen(for: position, in: world)
+        let localPlayable = localScreen.playableFrame
+        let notchScreen = world.allScreens.first(where: { $0.notchRect != nil }) ?? localScreen
+        let screen = localScreen
+        let playable = localPlayable
 
         // Do not interrupt an active airborne throw unless hiding/fleeing.
         if isThrown && intent != .stealthHide && intent != .fleeOffscreen {
             return
         }
 
+        let wasWindowEdgePeeking = isWindowEdgePeeking
         isCrouchingBeforeJump = false
         isJumpingArc = false
         isFollowingCursor = false
@@ -696,11 +788,11 @@ public final class PhysicsEngine {
         teaseBackHopLanded = false
         resetPoseFlags()
 
-        // Exiting notch peek launches Luffy into a tumbling throw off the notch!
+        // Exiting notch peek launches into a tumbling throw off the notch!
         let wasNotchIntent = (previousIntent == .peekFromNotch || previousIntent == .peekBackIn)
         let isNotchIntent = (intent == .peekFromNotch || intent == .peekBackIn)
         let wasElevatedOnNotch = (notchPhase == .slingshotClimb || notchPhase == .peekOut)
-            || (wasNotchIntent && screen.notchRect != nil && position.y > playable.minY + 20)
+            || (wasNotchIntent && notchScreen.notchRect != nil && position.y > notchScreen.playableFrame.minY + 20)
         if wasNotchIntent && !isNotchIntent && intent != .stealthHide && intent != .fleeOffscreen && wasElevatedOnNotch {
             notchPhase = .none
             notchPhaseElapsed = 0
@@ -716,6 +808,29 @@ public final class PhysicsEngine {
             velocity = CGVector(dx: facingRight ? 160 : -160, dy: -170)
             triggerRubberSquash(targetX: 0.90, targetY: 1.12)
             return
+        }
+
+        // Exiting window edge peek hops playfully away from the edge
+        if case .peekFromWindowEdge(_, let prevSide) = previousIntent {
+            let isStillEdgePeek: Bool
+            if case .peekFromWindowEdge = intent { isStillEdgePeek = true } else { isStillEdgePeek = false }
+            if !isStillEdgePeek && intent != .stealthHide && intent != .fleeOffscreen && !isStraightFall
+                && (wasWindowEdgePeeking || position.y > playable.minY + 12) {
+                slingshotArmRemaining = 0
+                slingshotAnchor = nil
+                rubberArmStart = nil
+                rubberArmEnd = nil
+                isSlingshotting = false
+                activePerchWindowID = nil
+                isStraightFall = false
+                isThrown = true
+                isFalling = true
+                let pushVX: CGFloat = (prevSide == .left) ? -220 : 220
+                velocity = CGVector(dx: pushVX, dy: 180)
+                facingRight = pushVX >= 0
+                triggerRubberSquash(targetX: 0.90, targetY: 1.12)
+                return
+            }
         }
 
         // Exiting wallCling playfully pushes off the wall (except seamless wall exits)
@@ -776,13 +891,15 @@ public final class PhysicsEngine {
                 isStraightFall = false
                 isThrown = true
                 isFalling = true
-                let clampedX = clampX(hangX, in: screen)
+                let hangScreen = activeScreen(for: CGPoint(x: hangX, y: position.y), in: world)
+                let hangPlayable = hangScreen.playableFrame
+                let clampedX = clampX(hangX, in: hangScreen)
                 let kickVX: CGFloat
                 let kickVY: CGFloat
-                if clampedX < playable.minX + playable.width * 0.35 {
+                if clampedX < hangPlayable.minX + hangPlayable.width * 0.35 {
                     kickVX = -460
                     kickVY = -100
-                } else if clampedX > playable.maxX - playable.width * 0.35 {
+                } else if clampedX > hangPlayable.maxX - hangPlayable.width * 0.35 {
                     kickVX = 460
                     kickVY = -100
                 } else {
@@ -845,10 +962,11 @@ public final class PhysicsEngine {
             isStraightFall = false
             isHiddenOffscreen = false
             opacity = 1.0
-            let goLeft = position.x < screen.frame.midX
+            let span = horizontalSpan(for: position, in: world)
+            let goLeft = position.x < (span.minX + span.maxX) * 0.5
             fleeTargetX = goLeft
-                ? screen.frame.minX - characterSize * 0.85
-                : screen.frame.maxX + characterSize * 0.85
+                ? span.minX - characterSize * 0.85
+                : span.maxX + characterSize * 0.85
             facingRight = !goLeft
             if traversalStyle == .rubberSlingshot {
                 slingshotArmRemaining = 0.18
@@ -862,23 +980,27 @@ public final class PhysicsEngine {
             activePerchWindowID = nil
             isFalling = false
             isStraightFall = false
-            if let notch = screen.notchRect {
+            if let notch = notchScreen.notchRect {
                 // Slide smoothly down into notch head-only peek position.
                 notchPhase = .peekOut
                 notchPhaseElapsed = 0
-                position = CGPoint(x: notch.midX, y: max(playable.minY, notch.minY - characterSize * 0.45))
+                position = CGPoint(x: notch.midX, y: max(notchScreen.playableFrame.minY, notch.minY - characterSize * 0.45))
             } else if isHiddenOffscreen || opacity < 0.5 || previousIntent == .fleeOffscreen || previousIntent == .stealthHide {
                 notchPhase = .none
-                if position.x <= screen.frame.midX {
+                let span = horizontalSpan(for: position, in: world)
+                let spanMidX = (span.minX + span.maxX) * 0.5
+                if position.x <= spanMidX {
+                    let leftScreen = activeScreen(for: CGPoint(x: span.minX + 1, y: position.y), in: world)
                     position = CGPoint(
-                        x: screen.frame.minX - characterSize * 0.55,
-                        y: playable.minY
+                        x: span.minX - characterSize * 0.55,
+                        y: leftScreen.playableFrame.minY
                     )
                     facingRight = true
                 } else {
+                    let rightScreen = activeScreen(for: CGPoint(x: span.maxX - 1, y: position.y), in: world)
                     position = CGPoint(
-                        x: screen.frame.maxX + characterSize * 0.55,
-                        y: playable.minY
+                        x: span.maxX + characterSize * 0.55,
+                        y: rightScreen.playableFrame.minY
                     )
                     facingRight = false
                 }
@@ -894,7 +1016,7 @@ public final class PhysicsEngine {
             isHiddenOffscreen = false
             opacity = 1.0
             velocity = .zero
-            if let notch = screen.notchRect {
+            if let notch = notchScreen.notchRect {
                 // 4-phase notch catch — never teleport! Start aimAndShoot from current position.
                 if notchPhase == .none {
                     notchPhase = .aimAndShoot
@@ -932,11 +1054,12 @@ public final class PhysicsEngine {
             isStraightFall = false
             isHiddenOffscreen = false
             opacity = 1.0
-            let target = menuBarAnchorTarget(anchor: anchor, screen: screen)
+            let anchorScreen = world.screen
+            let target = menuBarAnchorTarget(anchor: anchor, screen: anchorScreen)
             if hypot(target.x - position.x, target.y - position.y) > 20,
                traversalStyle == .rubberSlingshot || presentation.usesRubberArm {
                 slingshotArmRemaining = 0.36
-                slingshotAnchor = CGPoint(x: target.x, y: playable.maxY)
+                slingshotAnchor = CGPoint(x: target.x, y: anchorScreen.playableFrame.maxY)
             }
 
         case .perchOnWindow(let targetWindow):
@@ -945,32 +1068,89 @@ public final class PhysicsEngine {
             isHiddenOffscreen = false
             opacity = 1.0
             let sameWindow = (activePerchWindowID == targetWindow.windowID)
+            if !sameWindow {
+                perchHasArrived = false
+                perchPatrolTargetX = nil
+                perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
+            } else {
+                perchHasArrived = true
+            }
             if !sameWindow,
-               let liveWindow = world.windows.first(where: { $0.isTopEdgeVisible && $0.windowID == targetWindow.windowID }),
-               liveWindow.appKitFrame.maxY <= playable.maxY - 40 {
-                let target = windowPerchTarget(for: liveWindow, screen: screen)
-                let dist = hypot(target.x - position.x, target.y - position.y)
-                if dist > 24 {
-                    perchCrouchRemaining = 0.12
-                    perchCrouchElapsed = 0
-                    perchJumpStart = position
-                    perchJumpElapsed = 0
-                    perchJumpDuration = max(0.32, min(0.56, Double(dist) / 1400.0))
-                    isCrouchingBeforeJump = true
-                    isJumpingArc = false
-                    triggerRubberSquash(targetX: 1.10, targetY: 0.90)
-                    facingRight = target.x >= position.x
-                    if traversalStyle == .rubberSlingshot {
-                        slingshotArmRemaining = perchJumpDuration + 0.12
-                        slingshotAnchor = target
+               let liveWindow = world.windows.first(where: { $0.isTopEdgeVisible && $0.windowID == targetWindow.windowID }) {
+                let winScreen = activeScreen(
+                    for: CGPoint(x: liveWindow.appKitFrame.midX, y: liveWindow.appKitFrame.midY),
+                    in: world
+                )
+                if liveWindow.appKitFrame.maxY <= winScreen.playableFrame.maxY - 40 {
+                    let target = windowPerchTarget(for: liveWindow, screen: winScreen)
+                    let dist = hypot(target.x - position.x, target.y - position.y)
+                    if dist > 24 {
+                        perchCrouchRemaining = 0.12
+                        perchCrouchElapsed = 0
+                        perchJumpStart = position
+                        perchJumpElapsed = 0
+                        perchJumpDuration = max(0.32, min(0.56, Double(dist) / 1400.0))
+                        isCrouchingBeforeJump = true
+                        isJumpingArc = false
+                        triggerRubberSquash(targetX: 1.10, targetY: 0.90)
+                        facingRight = target.x >= position.x
+                        if traversalStyle == .rubberSlingshot {
+                            slingshotArmRemaining = perchJumpDuration + 0.12
+                            slingshotAnchor = target
+                        }
+                    } else {
+                        perchCrouchRemaining = 0
+                        perchCrouchElapsed = 0
+                        isCrouchingBeforeJump = false
+                        isJumpingArc = false
                     }
-                } else {
-                    perchCrouchRemaining = 0
-                    perchCrouchElapsed = 0
-                    isCrouchingBeforeJump = false
-                    isJumpingArc = false
                 }
             }
+
+        case .peekFromWindowEdge(let window, let side):
+            activePerchWindowID = nil
+            perchHasArrived = false
+            perchPatrolTargetX = nil
+            isFalling = false
+            isStraightFall = false
+            isHiddenOffscreen = false
+            opacity = 1.0
+            velocity = .zero
+            let liveWindow = world.windows.first(where: { $0.windowID == window.windowID }) ?? window
+            let target = sideEdgePeekTarget(for: liveWindow, side: side, in: world)
+            facingRight = target.x >= position.x
+            if hypot(target.x - position.x, target.y - position.y) > 4,
+               traversalStyle == .rubberSlingshot {
+                slingshotArmRemaining = 0.36
+                slingshotAnchor = target
+            } else {
+                slingshotArmRemaining = 0
+                slingshotAnchor = nil
+            }
+
+        case .dodgeCursor(let cursor):
+            activePerchWindowID = nil
+            perchHasArrived = false
+            perchPatrolTargetX = nil
+            isHiddenOffscreen = false
+            opacity = 1.0
+            isDodgingCursor = true
+            dodgeCursorTargetX = cursor.x
+            let span = horizontalSpan(for: position, in: world)
+            let halfW = characterSize * 0.5
+            let minX = span.minX + halfW
+            let maxX = span.maxX - halfW
+            var dir: CGFloat = position.x >= cursor.x ? 1 : -1
+            if dir < 0 && (position.x - minX) < 110 {
+                dir = 1
+            } else if dir > 0 && (maxX - position.x) < 110 {
+                dir = -1
+            }
+            velocity = CGVector(dx: dir * 290, dy: 320)
+            isFalling = true
+            isStraightFall = false
+            facingRight = dir >= 0
+            triggerRubberSquash(targetX: 0.88, targetY: 1.14)
 
         case .wallJumpBounce(let side):
             activePerchWindowID = nil
@@ -982,10 +1162,13 @@ public final class PhysicsEngine {
             parkourPhase = .aimCrouch
             parkourPhaseElapsed = 0
             parkourSlingStart = position
+            let span = horizontalSpan(for: position, in: world)
             let halfW = characterSize * 0.5
-            let wallX = (side == .left) ? (playable.minX + halfW) : (playable.maxX - halfW)
-            let wallY = max(playable.minY, min(playable.maxY - characterSize, playable.minY + playable.height * 0.48))
-            parkourWallTarget = CGPoint(x: clampX(wallX, in: screen), y: wallY)
+            let wallX = (side == .left) ? (span.minX + halfW) : (span.maxX - halfW)
+            let wallScreen = activeScreen(for: CGPoint(x: wallX, y: position.y), in: world)
+            let wallPlayable = wallScreen.playableFrame
+            let wallY = max(wallPlayable.minY, min(wallPlayable.maxY - characterSize, wallPlayable.minY + wallPlayable.height * 0.48))
+            parkourWallTarget = CGPoint(x: clampX(wallX, for: position, in: world), y: wallY)
             facingRight = (side == .right)
             triggerRubberSquash(targetX: 1.12, targetY: 0.88)
 
@@ -999,10 +1182,13 @@ public final class PhysicsEngine {
             parkourPhase = .aimCrouch
             parkourPhaseElapsed = 0
             parkourSlingStart = position
+            let span = horizontalSpan(for: position, in: world)
             let halfW = characterSize * 0.5
-            let wallX = (side == .left) ? (playable.minX + halfW) : (playable.maxX - halfW)
-            let wallY = max(playable.minY, min(playable.maxY - characterSize, playable.minY + playable.height * 0.56))
-            parkourWallTarget = CGPoint(x: clampX(wallX, in: screen), y: wallY)
+            let wallX = (side == .left) ? (span.minX + halfW) : (span.maxX - halfW)
+            let wallScreen = activeScreen(for: CGPoint(x: wallX, y: position.y), in: world)
+            let wallPlayable = wallScreen.playableFrame
+            let wallY = max(wallPlayable.minY, min(wallPlayable.maxY - characterSize, wallPlayable.minY + wallPlayable.height * 0.56))
+            parkourWallTarget = CGPoint(x: clampX(wallX, for: position, in: world), y: wallY)
             facingRight = (side == .right)
             triggerRubberSquash(targetX: 1.12, targetY: 0.88)
 
@@ -1013,16 +1199,19 @@ public final class PhysicsEngine {
             isHiddenOffscreen = false
             opacity = 1.0
             velocity = .zero
+            let span = horizontalSpan(for: position, in: world)
             let halfW = characterSize * 0.5
-            let wallX = clampX(side == .left ? (playable.minX + halfW) : (playable.maxX - halfW), in: screen)
-            let startY = min(max(position.y, playable.minY), playable.minY + playable.height * 0.32)
-            let targetY = max(startY + 120, min(playable.maxY - characterSize * 1.15, playable.minY + playable.height * 0.78))
+            let wallX = clampX(side == .left ? (span.minX + halfW) : (span.maxX - halfW), for: position, in: world)
+            let wallScreen = activeScreen(for: CGPoint(x: wallX, y: position.y), in: world)
+            let wallPlayable = wallScreen.playableFrame
+            let startY = min(max(position.y, wallPlayable.minY), wallPlayable.minY + wallPlayable.height * 0.32)
+            let targetY = max(startY + 120, min(wallPlayable.maxY - characterSize * 1.15, wallPlayable.minY + wallPlayable.height * 0.78))
             wallClimbStartX = position.x
             wallClimbStartY = position.y
             wallClimbTargetY = targetY
             wallClimbElapsed = 0
             wallClimbApproachDuration = 0.28
-            if abs(position.x - wallX) <= characterSize * 0.55 && position.y <= playable.minY + playable.height * 0.35 {
+            if abs(position.x - wallX) <= characterSize * 0.55 && position.y <= wallPlayable.minY + wallPlayable.height * 0.35 {
                 position.x = wallX
                 wallClimbPhase = .climbing
                 isWallClimbing = true
@@ -1042,8 +1231,10 @@ public final class PhysicsEngine {
             isHiddenOffscreen = false
             opacity = 1.0
             velocity = .zero
-            let clampedX = clampX(x, in: screen)
-            let hangY = max(playable.minY, playable.maxY - characterSize)
+            let hangScreen = activeScreen(for: CGPoint(x: x, y: position.y), in: world)
+            let hangPlayable = hangScreen.playableFrame
+            let clampedX = clampX(x, in: hangScreen)
+            let hangY = max(hangPlayable.minY, hangPlayable.maxY - characterSize)
             menuBarPlayTarget = CGPoint(x: clampedX, y: hangY)
             menuBarPlayPhase = .aimCrouch
             menuBarPlayElapsed = 0
@@ -1097,7 +1288,8 @@ public final class PhysicsEngine {
             isHiddenOffscreen = false
             opacity = 1.0
             let activeRect = world.searchBarFrame ?? rect
-            let target = searchBarPerchTarget(for: activeRect, screen: screen)
+            let searchScreen = activeScreen(for: CGPoint(x: activeRect.midX, y: activeRect.midY), in: world)
+            let target = searchBarPerchTarget(for: activeRect, screen: searchScreen)
             if !wasSearchBarPerch,
                hypot(target.x - position.x, target.y - position.y) > 28,
                traversalStyle == .rubberSlingshot {
@@ -1181,8 +1373,8 @@ public final class PhysicsEngine {
             let dist = hypot(target.x - center.x, target.y - center.y)
             if dist < characterSize * 1.05 && !isFalling && activePerchWindowID == nil {
                 let preferredOffset: CGFloat = position.x <= target.x ? -82 : 82
-                let primaryHopX = clampX(position.x + preferredOffset, in: screen)
-                let alternateHopX = clampX(position.x - preferredOffset, in: screen)
+                let primaryHopX = clampX(position.x + preferredOffset, for: position, in: world)
+                let alternateHopX = clampX(position.x - preferredOffset, for: position, in: world)
                 let hopTargetX = abs(primaryHopX - position.x) >= 48 ? primaryHopX : alternateHopX
                 if abs(hopTargetX - position.x) >= 48 {
                     teaseBackHopActive = true
@@ -1250,11 +1442,10 @@ public final class PhysicsEngine {
     // MARK: - Throw & Bounce Physics (Fixes #7 & #16)
 
     private func stepThrown(dt: TimeInterval, world: WorldState) {
-        let playable = world.screen.playableFrame
+        let span = horizontalSpan(for: position, in: world)
         let halfW = characterSize * 0.5
-        let minX = playable.minX + halfW
-        let maxX = playable.maxX - halfW
-        let ceilingY = max(playable.minY, playable.maxY - characterSize * 0.8)
+        let minX = span.minX + halfW
+        let maxX = span.maxX - halfW
 
         stepScaleSpring(dt: dt, targetX: 1.0, targetY: 1.0)
 
@@ -1266,14 +1457,14 @@ public final class PhysicsEngine {
         position.x += velocity.dx * dt
         position.y += velocity.dy * dt
 
-        // Left / right wall bounce
+        // Left / right outer span wall bounce
         if minX <= maxX {
             if position.x <= minX {
                 position.x = minX
                 let vxBefore = velocity.dx
                 if vxBefore < 0 {
                     if abs(vxBefore) >= 110 {
-                        emitImpactBurst(at: CGPoint(x: playable.minX, y: position.y + characterSize * 0.45))
+                        emitImpactBurst(at: CGPoint(x: span.minX, y: position.y + characterSize * 0.45))
                     }
                     velocity.dx = -vxBefore * 0.68
                     facingRight = true
@@ -1285,7 +1476,7 @@ public final class PhysicsEngine {
                 let vxBefore = velocity.dx
                 if vxBefore > 0 {
                     if abs(vxBefore) >= 110 {
-                        emitImpactBurst(at: CGPoint(x: playable.maxX, y: position.y + characterSize * 0.45))
+                        emitImpactBurst(at: CGPoint(x: span.maxX, y: position.y + characterSize * 0.45))
                     }
                     velocity.dx = -vxBefore * 0.68
                     facingRight = false
@@ -1294,15 +1485,17 @@ public final class PhysicsEngine {
                 }
             }
         } else {
-            position.x = playable.midX
+            position.x = (span.minX + span.maxX) * 0.5
         }
 
-        // Top ceiling bounce
-        if ceilingY > playable.minY && position.y >= ceilingY && velocity.dy > 0 {
+        // Top ceiling bounce on the screen currently occupied
+        let currentPlayable = activeScreen(for: position, in: world).playableFrame
+        let currentCeilingY = max(currentPlayable.minY, currentPlayable.maxY - characterSize * 0.8)
+        if currentCeilingY > currentPlayable.minY && position.y >= currentCeilingY && velocity.dy > 0 {
             let vyBefore = velocity.dy
-            position.y = ceilingY
+            position.y = currentCeilingY
             if vyBefore > 130 {
-                emitImpactBurst(at: CGPoint(x: position.x, y: ceilingY + characterSize * 0.85))
+                emitImpactBurst(at: CGPoint(x: position.x, y: currentCeilingY + characterSize * 0.85))
             }
             velocity.dy = -vyBefore * 0.55
             wallBonkRemaining = 0.14
@@ -1373,6 +1566,11 @@ public final class PhysicsEngine {
         isFalling = false
         isStraightFall = false
         activePerchWindowID = windowID
+        perchHasArrived = (windowID != nil)
+        perchPatrolTargetX = nil
+        if windowID != nil {
+            perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
+        }
         triggerRubberSquash(targetX: 1.12, targetY: 0.88)
         isLandingSquash = true
         landingSquashRemaining = 0.14
@@ -1434,14 +1632,15 @@ public final class PhysicsEngine {
     }
 
     private func stepPeekBackIn(dt: TimeInterval, world: WorldState) {
-        let screen = world.screen
-        let playable = screen.playableFrame
+        let localScreen = activeScreen(for: position, in: world)
+        let notchScreen = world.allScreens.first(where: { $0.notchRect != nil }) ?? localScreen
+        let playable = localScreen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
 
-        if let notch = screen.notchRect {
+        if let notch = notchScreen.notchRect {
             notchPhase = .peekOut
-            let target = notchPeekTarget(notch: notch, screen: screen)
+            let target = notchPeekTarget(notch: notch, screen: notchScreen)
             springMove(toward: target, dt: dt)
             isMoving = false
             rotationRadians = sin(CGFloat(intentElapsed) * 2.4) * 0.035
@@ -1449,11 +1648,12 @@ public final class PhysicsEngine {
             verticalBounceOffset = 0
         } else {
             notchPhase = .none
+            let span = horizontalSpan(for: position, in: world)
             let halfW = characterSize * 0.5
-            let fromLeft = position.x <= screen.frame.midX
+            let fromLeft = position.x <= (span.minX + span.maxX) * 0.5
             let peekX = fromLeft
-                ? playable.minX + halfW + 18
-                : playable.maxX - halfW - 18
+                ? span.minX + halfW + 18
+                : span.maxX - halfW - 18
             facingRight = fromLeft
             let target = CGPoint(x: peekX, y: playable.minY)
             moveSmoothly(toward: target, speed: 420, dt: dt)
@@ -1466,7 +1666,7 @@ public final class PhysicsEngine {
         world: WorldState,
         traversalStyle: TraversalStyle
     ) {
-        let screen = world.screen
+        let screen = world.allScreens.first(where: { $0.notchRect != nil }) ?? activeScreen(for: position, in: world)
         let playable = screen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
@@ -1649,15 +1849,51 @@ public final class PhysicsEngine {
         dt: TimeInterval,
         targetWindow: WindowInfo,
         world: WorldState,
-        traversalStyle: TraversalStyle
+        traversalStyle: TraversalStyle,
+        livePerchedWindowFrame: CGRect? = nil
     ) -> Bool {
-        let playable = world.screen.playableFrame
-        guard let liveWindow = world.windows.first(where: { $0.isTopEdgeVisible && $0.windowID == targetWindow.windowID }),
-              liveWindow.appKitFrame.maxY <= playable.maxY - 40,
+        let localPlayable = activeScreen(for: position, in: world).playableFrame
+        guard let baseWindow = world.windows.first(where: { $0.isTopEdgeVisible && $0.windowID == targetWindow.windowID }) else {
+            if activePerchWindowID == targetWindow.windowID || position.y > localPlayable.minY + 2 {
+                activePerchWindowID = nil
+                perchHasArrived = false
+                perchPatrolTargetX = nil
+                isRooftopPatrolling = false
+                isCrouchingBeforeJump = false
+                isJumpingArc = false
+                isStraightFall = true
+                isFalling = true
+                velocity = CGVector(dx: 0, dy: -160)
+                rotationRadians = 0
+            }
+            return false
+        }
+
+        var liveWindow = baseWindow
+        if activePerchWindowID == baseWindow.windowID, let liveFrame = livePerchedWindowFrame {
+            let shiftX = liveFrame.origin.x - baseWindow.appKitFrame.origin.x
+            liveWindow.appKitFrame = liveFrame
+            if let sMin = liveWindow.visibleTopSpanMinX {
+                liveWindow.visibleTopSpanMinX = sMin + shiftX
+            }
+            if let sMax = liveWindow.visibleTopSpanMaxX {
+                liveWindow.visibleTopSpanMaxX = sMax + shiftX
+            }
+        }
+
+        let winScreen = activeScreen(
+            for: CGPoint(x: liveWindow.appKitFrame.midX, y: liveWindow.appKitFrame.midY),
+            in: world
+        )
+        let playable = winScreen.playableFrame
+        guard liveWindow.appKitFrame.maxY <= playable.maxY - 40,
               liveWindow.appKitFrame.maxY >= playable.minY,
               liveWindow.appKitFrame.intersects(playable) else {
-            if activePerchWindowID == targetWindow.windowID || position.y > playable.minY + 2 {
+            if activePerchWindowID == targetWindow.windowID || position.y > localPlayable.minY + 2 {
                 activePerchWindowID = nil
+                perchHasArrived = false
+                perchPatrolTargetX = nil
+                isRooftopPatrolling = false
                 isCrouchingBeforeJump = false
                 isJumpingArc = false
                 isStraightFall = true
@@ -1673,10 +1909,11 @@ public final class PhysicsEngine {
         isFalling = false
         isStraightFall = false
 
-        let target = windowPerchTarget(for: liveWindow, screen: world.screen)
+        let target = windowPerchTarget(for: liveWindow, screen: winScreen)
 
         // Phase 1: Crisp 0.12s crouch anticipation before jumping
         if isCrouchingBeforeJump {
+            isRooftopPatrolling = false
             perchCrouchRemaining = max(0, perchCrouchRemaining - dt)
             perchCrouchElapsed += dt
             facingRight = target.x >= position.x
@@ -1705,6 +1942,7 @@ public final class PhysicsEngine {
 
         // Phase 2: Springy parabolic launch arc
         if isJumpingArc {
+            isRooftopPatrolling = false
             perchJumpElapsed += dt
             let t = min(1.0, CGFloat(perchJumpElapsed / max(perchJumpDuration, 0.01)))
             let linearX = perchJumpStart.x + (target.x - perchJumpStart.x) * t
@@ -1753,6 +1991,9 @@ public final class PhysicsEngine {
                 slingshotAnchor = nil
                 slingshotArmRemaining = 0
                 activePerchWindowID = liveWindow.windowID
+                perchHasArrived = true
+                perchPatrolTargetX = nil
+                perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
                 triggerRubberSquash(targetX: 1.12, targetY: 0.88)
                 rotationRadians = 0
                 isLandingSquash = true
@@ -1761,12 +2002,275 @@ public final class PhysicsEngine {
             return true
         }
 
-        // Phase 3: Perched atop the visible window
+        // Phase 3: Perched atop the visible window + rooftop patrol
         activePerchWindowID = liveWindow.windowID
-        let arrived = moveSmoothly(toward: target, speed: Self.slingshotSpeed, dt: dt)
-        updateSlingshotArm(dt: dt, arrived: arrived, traversalStyle: traversalStyle)
-        resetProceduralTransforms(dt: dt, applyBreathing: arrived && !isLandingSquash)
+        let liveTopY = windowPerchY(for: liveWindow, screen: winScreen)
+
+        if isWindowDragRiding {
+            position.y = liveTopY
+            isRooftopPatrolling = false
+            isMoving = false
+            isSlingshotting = false
+            rubberArmStart = nil
+            rubberArmEnd = nil
+            stepScaleSpring(dt: dt, targetX: 1.07, targetY: 0.93)
+            return true
+        }
+
+        if !perchHasArrived {
+            let arrived = moveSmoothly(toward: target, speed: Self.slingshotSpeed, dt: dt)
+            updateSlingshotArm(dt: dt, arrived: arrived, traversalStyle: traversalStyle)
+            if arrived {
+                perchHasArrived = true
+                perchPatrolTargetX = nil
+                perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
+            }
+            resetProceduralTransforms(dt: dt, applyBreathing: arrived && !isLandingSquash)
+            return true
+        }
+
+        updateSlingshotArm(dt: dt, arrived: true, traversalStyle: traversalStyle)
+        position.y = liveTopY
+
+        if isCursorAttentionBraking {
+            isRooftopPatrolling = false
+            isMoving = false
+            velocity = .zero
+            if let attentionX = cursorAttentionTargetX, abs(attentionX - position.x) > 2 {
+                facingRight = attentionX >= position.x
+            }
+            let curiousTilt: CGFloat = facingRight ? -0.06 : 0.06
+            rotationRadians += (curiousTilt - rotationRadians) * (1.0 - exp(-12.0 * CGFloat(dt)))
+            verticalBounceOffset *= exp(-16.0 * CGFloat(dt))
+            resetScaleOnly(dt: dt, applyBreathing: !isLandingSquash)
+            return true
+        }
+
+        let halfW = characterSize * 0.5
+        let frame = liveWindow.appKitFrame
+        let rawMin: CGFloat
+        let rawMax: CGFloat
+        if let spanMin = liveWindow.visibleTopSpanMinX,
+           let spanMax = liveWindow.visibleTopSpanMaxX,
+           spanMin <= spanMax {
+            rawMin = spanMin + halfW * 0.6
+            rawMax = spanMax - halfW * 0.6
+        } else {
+            rawMin = frame.minX + max(frame.width * 0.38, 76)
+            rawMax = frame.maxX - halfW - 8
+        }
+        let allowedMin = max(playable.minX + halfW, rawMin)
+        let allowedMax = min(playable.maxX - halfW, rawMax)
+
+        if allowedMin <= allowedMax {
+            position.x = min(max(position.x, allowedMin), allowedMax)
+        }
+
+        if allowedMax - allowedMin >= max(110, characterSize * 1.6) {
+            if perchPatrolTargetX == nil {
+                isRooftopPatrolling = false
+                isMoving = false
+                velocity = .zero
+                perchPatrolWaitRemaining = max(0, perchPatrolWaitRemaining - dt)
+                if perchPatrolWaitRemaining <= 0 {
+                    var ranges: [ClosedRange<CGFloat>] = []
+                    if position.x - 55 >= allowedMin {
+                        ranges.append(allowedMin...(position.x - 55))
+                    }
+                    if position.x + 55 <= allowedMax {
+                        ranges.append((position.x + 55)...allowedMax)
+                    }
+                    if let range = ranges.randomElement() {
+                        perchPatrolTargetX = CGFloat.random(in: range)
+                    }
+                }
+                resetProceduralTransforms(dt: dt, applyBreathing: !isLandingSquash)
+            }
+
+            if let rawPatrolX = perchPatrolTargetX {
+                let patrolX = min(max(rawPatrolX, allowedMin), allowedMax)
+                perchPatrolTargetX = patrolX
+                let dx = patrolX - position.x
+                if abs(dx) <= 2.0 {
+                    position.x = patrolX
+                    position.y = liveTopY
+                    velocity = .zero
+                    isRooftopPatrolling = false
+                    isMoving = false
+                    perchPatrolTargetX = nil
+                    perchPatrolWaitRemaining = 2.4
+                    resetProceduralTransforms(dt: dt, applyBreathing: !isLandingSquash)
+                } else {
+                    let patrolSpeed: CGFloat = 78
+                    let stepX = min(abs(dx), patrolSpeed * CGFloat(dt))
+                    let dir: CGFloat = dx >= 0 ? 1 : -1
+                    position.x += dir * stepX
+                    position.y = liveTopY
+                    facingRight = dir >= 0
+                    velocity = CGVector(dx: dir * patrolSpeed, dy: 0)
+                    isRooftopPatrolling = true
+                    isMoving = true
+                    strideDistance += stepX
+                    verticalBounceOffset = abs(sin(strideDistance * 0.08)) * 2.5
+                    let targetLean: CGFloat = dir >= 0 ? -0.025 : 0.025
+                    rotationRadians += (targetLean - rotationRadians) * (1.0 - exp(-12.0 * CGFloat(dt)))
+                    resetScaleOnly(dt: dt, applyBreathing: false)
+                }
+            }
+        } else {
+            isRooftopPatrolling = false
+            isMoving = false
+            perchPatrolTargetX = nil
+            velocity = .zero
+            resetProceduralTransforms(dt: dt, applyBreathing: !isLandingSquash)
+        }
+
         return true
+    }
+
+    private func stepWindowEdgePeek(
+        dt: TimeInterval,
+        window: WindowInfo,
+        side: ScreenSide,
+        world: WorldState,
+        traversalStyle: TraversalStyle
+    ) {
+        guard let liveWindow = world.windows.first(where: {
+            $0.windowID == window.windowID && (side == .left ? $0.isLeftEdgeVisible : $0.isRightEdgeVisible)
+        }) else {
+            isWindowEdgePeeking = false
+            windowEdgePeekSide = nil
+            isSlingshotting = false
+            rubberArmStart = nil
+            rubberArmEnd = nil
+            let localPlayable = activeScreen(for: position, in: world).playableFrame
+            if isFalling || position.y > localPlayable.minY + 2 {
+                if !isStraightFall {
+                    isStraightFall = true
+                    isFalling = true
+                    velocity = CGVector(dx: 0, dy: -160)
+                    rotationRadians = 0
+                }
+                stepStraightFall(dt: dt, world: world, allowWindowPerch: false)
+            } else {
+                keepGroundedOrOnPerch(dt: dt, world: world)
+                resetProceduralTransforms(dt: dt, applyBreathing: !isLandingSquash)
+            }
+            return
+        }
+
+        isHiddenOffscreen = false
+        opacity = 1.0
+        isFalling = false
+        isStraightFall = false
+
+        let target = sideEdgePeekTarget(for: liveWindow, side: side, in: world)
+        let dist = hypot(target.x - position.x, target.y - position.y)
+
+        if !isWindowEdgePeeking && dist > 4.0 {
+            let arrived = moveSmoothly(toward: target, speed: Self.slingshotSpeed, dt: dt)
+            if traversalStyle == .rubberSlingshot {
+                isSlingshotting = true
+                let shoulder = shoulderPoint()
+                rubberArmStart = shoulder
+                let progress = CGFloat(min(max(intentElapsed / 0.16, 0), 1))
+                rubberArmEnd = dynamicRubberArmEnd(from: shoulder, toward: target, progress: progress)
+            } else {
+                isSlingshotting = false
+                rubberArmStart = nil
+                rubberArmEnd = nil
+            }
+
+            if arrived || hypot(target.x - position.x, target.y - position.y) <= 4.0 {
+                position = target
+                velocity = .zero
+                isMoving = false
+                isWindowEdgePeeking = true
+                windowEdgePeekSide = side
+                facingRight = (side == .left)
+                isSlingshotting = false
+                rubberArmStart = nil
+                rubberArmEnd = nil
+                triggerRubberSquash(targetX: 1.08, targetY: 0.92)
+            } else {
+                stepScaleSpring(dt: dt, targetX: 0.94, targetY: 1.06)
+                rotationRadians = facingRight ? -0.06 : 0.06
+                verticalBounceOffset = 0
+            }
+        } else {
+            position = target
+            velocity = .zero
+            isMoving = false
+            isWindowEdgePeeking = true
+            windowEdgePeekSide = side
+            facingRight = (side == .left)
+            isSlingshotting = false
+            rubberArmStart = nil
+            rubberArmEnd = nil
+            rotationRadians = sin(CGFloat(intentElapsed) * 2.8) * 0.05
+            verticalBounceOffset = 0
+            stepScaleSpring(dt: dt, targetX: 1.0, targetY: 1.0)
+        }
+    }
+
+    private func stepDodgeCursor(
+        dt: TimeInterval,
+        awayFrom cursor: CGPoint,
+        world: WorldState
+    ) {
+        isHiddenOffscreen = false
+        opacity = 1.0
+        isDodgingCursor = true
+
+        if isFalling {
+            let prevY = position.y
+            let landing = landingSurface(
+                at: position,
+                prevY: prevY,
+                world: world,
+                allowWindowPerch: true,
+                visibleOnly: true
+            )
+            velocity.dy -= Self.gravity * dt
+            position.x = clampX(position.x + velocity.dx * CGFloat(dt), for: position, in: world)
+            position.y += velocity.dy * dt
+            isMoving = true
+            strideDistance += abs(velocity.dx) * CGFloat(dt)
+            rotationRadians = facingRight ? -0.08 : 0.08
+            verticalBounceOffset = 0
+            stepScaleSpring(dt: dt, targetX: 0.92, targetY: 1.10)
+
+            if position.y <= landing.y {
+                let impactSpeed = abs(velocity.dy)
+                position.y = landing.y
+                velocity = .zero
+                isFalling = false
+                isStraightFall = false
+                isMoving = false
+                activePerchWindowID = landing.windowID
+                if landing.windowID != nil {
+                    perchHasArrived = true
+                    perchPatrolTargetX = nil
+                    perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
+                }
+                facingRight = (dodgeCursorTargetX ?? cursor.x) >= position.x
+                triggerRubberSquash(targetX: 1.14, targetY: 0.86)
+                isLandingSquash = true
+                landingSquashRemaining = 0.14
+                if landing.windowID == nil {
+                    landingDustRemaining = 0.08
+                }
+                if impactSpeed >= 220 {
+                    emitImpactBurst(at: CGPoint(x: position.x, y: landing.y + 4))
+                }
+            }
+        } else {
+            keepGroundedOrOnPerch(dt: dt, world: world)
+            facingRight = (dodgeCursorTargetX ?? cursor.x) >= position.x
+            isMoving = false
+            velocity = .zero
+            resetProceduralTransforms(dt: dt, applyBreathing: !isLandingSquash)
+        }
     }
 
     private func stepSearchBarPerch(
@@ -1779,7 +2283,8 @@ public final class PhysicsEngine {
         opacity = 1.0
         isFalling = false
 
-        let target = searchBarPerchTarget(for: rect, screen: world.screen)
+        let searchScreen = activeScreen(for: CGPoint(x: rect.midX, y: rect.midY), in: world)
+        let target = searchBarPerchTarget(for: rect, screen: searchScreen)
         let arrived = moveSmoothly(toward: target, speed: Self.slingshotSpeed, dt: dt)
         if arrived {
             facingRight = searchBarHangFacingRight
@@ -1795,18 +2300,15 @@ public final class PhysicsEngine {
         leanAngle: CGFloat,
         world: WorldState
     ) {
-        let screen = world.screen
-        let playable = screen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
-
-        let floorY = playable.minY
 
         if isCursorAttentionBraking {
             let prevVX = velocity.dx
             velocity.dx *= exp(-18.0 * CGFloat(dt))
             if abs(velocity.dx) < 2 { velocity.dx = 0 }
-            position.x = clampX(position.x + velocity.dx * CGFloat(dt), in: screen)
+            position.x = clampX(position.x + velocity.dx * CGFloat(dt), for: position, in: world)
+            let updatedFloorY = activeScreen(for: position, in: world).playableFrame.minY
             isMoving = abs(velocity.dx) > 12
 
             if let targetX = cursorAttentionTargetX, abs(targetX - position.x) > 2 {
@@ -1820,12 +2322,12 @@ public final class PhysicsEngine {
             rotationRadians += (targetLean - rotationRadians) * blend
             verticalBounceOffset *= exp(-16.0 * CGFloat(dt))
 
-            if position.y > floorY + 0.5 || isFalling {
+            if position.y > updatedFloorY + 0.5 || isFalling {
                 velocity.dy -= Self.gravity * dt
                 position.y += velocity.dy * dt
-                if position.y <= floorY {
+                if position.y <= updatedFloorY {
                     let impactSpeed = abs(velocity.dy)
-                    position.y = floorY
+                    position.y = updatedFloorY
                     velocity.dy = 0
                     isFalling = false
                     isStraightFall = false
@@ -1834,11 +2336,11 @@ public final class PhysicsEngine {
                     landingSquashRemaining = 0.12
                     landingDustRemaining = 0.08
                     if impactSpeed >= 220 {
-                        emitImpactBurst(at: CGPoint(x: position.x, y: floorY + 4))
+                        emitImpactBurst(at: CGPoint(x: position.x, y: updatedFloorY + 4))
                     }
                 }
             } else {
-                position.y = floorY
+                position.y = updatedFloorY
                 velocity.dy = 0
                 isFalling = false
                 isStraightFall = false
@@ -1848,7 +2350,7 @@ public final class PhysicsEngine {
             return
         }
 
-        let clampedTargetX = clampX(rawTargetX, in: screen)
+        let clampedTargetX = clampX(rawTargetX, for: position, in: world)
         let dx = clampedTargetX - position.x
 
         if abs(dx) > 2.0 {
@@ -1871,12 +2373,13 @@ public final class PhysicsEngine {
             resetProceduralTransforms(dt: dt, applyBreathing: !isFalling && !isLandingSquash)
         }
 
-        if position.y > floorY + 0.5 || isFalling {
+        let postMoveFloorY = activeScreen(for: position, in: world).playableFrame.minY
+        if position.y > postMoveFloorY + 0.5 || isFalling {
             velocity.dy -= Self.gravity * dt
             position.y += velocity.dy * dt
-            if position.y <= floorY {
+            if position.y <= postMoveFloorY {
                 let impactSpeed = abs(velocity.dy)
-                position.y = floorY
+                position.y = postMoveFloorY
                 velocity.dy = 0
                 isFalling = false
                 isStraightFall = false
@@ -1885,11 +2388,11 @@ public final class PhysicsEngine {
                 landingSquashRemaining = 0.12
                 landingDustRemaining = 0.08
                 if impactSpeed >= 220 {
-                    emitImpactBurst(at: CGPoint(x: position.x, y: floorY + 4))
+                    emitImpactBurst(at: CGPoint(x: position.x, y: postMoveFloorY + 4))
                 }
             }
         } else {
-            position.y = floorY
+            position.y = postMoveFloorY
             velocity.dy = 0
             isFalling = false
             isStraightFall = false
@@ -1902,12 +2405,14 @@ public final class PhysicsEngine {
         world: WorldState,
         traversalStyle: TraversalStyle
     ) {
-        let playable = world.screen.playableFrame
+        let span = horizontalSpan(for: position, in: world)
+        let wallEdgeX = (side == .left) ? span.minX : span.maxX
+        let wallScreen = activeScreen(for: CGPoint(x: wallEdgeX, y: position.y), in: world)
+        let playable = wallScreen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
         isFalling = false
 
-        let wallEdgeX = (side == .left) ? playable.minX : playable.maxX
         let wallContact = CGPoint(
             x: wallEdgeX,
             y: max(playable.minY, min(playable.maxY - characterSize, playable.minY + playable.height * 0.48))
@@ -2004,12 +2509,14 @@ public final class PhysicsEngine {
         world: WorldState,
         traversalStyle: TraversalStyle
     ) {
-        let playable = world.screen.playableFrame
+        let span = horizontalSpan(for: position, in: world)
+        let wallEdgeX = (side == .left) ? span.minX : span.maxX
+        let wallScreen = activeScreen(for: CGPoint(x: wallEdgeX, y: position.y), in: world)
+        let playable = wallScreen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
         isFalling = false
 
-        let wallEdgeX = (side == .left) ? playable.minX : playable.maxX
         let wallContact = CGPoint(
             x: wallEdgeX,
             y: max(playable.minY, min(playable.maxY - characterSize, playable.minY + playable.height * 0.56))
@@ -2135,15 +2642,16 @@ public final class PhysicsEngine {
         world: WorldState,
         traversalStyle: TraversalStyle
     ) {
-        let screen = world.screen
+        let span = horizontalSpan(for: position, in: world)
+        let wallEdgeX = (side == .left) ? span.minX : span.maxX
+        let screen = activeScreen(for: CGPoint(x: wallEdgeX, y: position.y), in: world)
         let playable = screen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
         isFalling = false
 
         let halfW = characterSize * 0.5
-        let wallX = clampX(side == .left ? (playable.minX + halfW) : (playable.maxX - halfW), in: screen)
-        let wallEdgeX = (side == .left) ? playable.minX : playable.maxX
+        let wallX = clampX(side == .left ? (span.minX + halfW) : (span.maxX - halfW), for: position, in: world)
         let startClimbY = min(max(wallClimbStartY, playable.minY), playable.minY + playable.height * 0.32)
         let wallContact = CGPoint(x: wallEdgeX, y: startClimbY)
 
@@ -2281,7 +2789,7 @@ public final class PhysicsEngine {
         world: WorldState,
         traversalStyle: TraversalStyle
     ) {
-        let screen = world.screen
+        let screen = activeScreen(for: CGPoint(x: x, y: position.y), in: world)
         let playable = screen.playableFrame
         isHiddenOffscreen = false
         opacity = 1.0
@@ -2393,43 +2901,44 @@ public final class PhysicsEngine {
         targetX rawTargetX: CGFloat,
         world: WorldState
     ) {
-        let screen = world.screen
-        let playable = screen.playableFrame
+        let localScreen = activeScreen(for: position, in: world)
+        let playable = localScreen.playableFrame
         let floorY = playable.minY
         isHiddenOffscreen = false
         opacity = 1.0
 
-        let clampedTargetX = clampX(rawTargetX, in: screen)
+        let clampedTargetX = clampX(rawTargetX, for: position, in: world)
 
         if isCursorAttentionBraking {
             isRubberHopCrouching = false
             let prevVX = velocity.dx
             velocity.dx *= exp(-18.0 * CGFloat(dt))
             if abs(velocity.dx) < 2 { velocity.dx = 0 }
-            position.x = clampX(position.x + velocity.dx * CGFloat(dt), in: screen)
+            position.x = clampX(position.x + velocity.dx * CGFloat(dt), for: position, in: world)
+            let updatedFloorY = activeScreen(for: position, in: world).playableFrame.minY
 
             if let attnX = cursorAttentionTargetX, abs(attnX - position.x) > 2 {
                 facingRight = attnX >= position.x
             }
 
-            if isFalling || position.y > floorY + 0.5 {
+            if isFalling || position.y > updatedFloorY + 0.5 {
                 isRubberHopAirborne = true
                 velocity.dy -= Self.gravity * CGFloat(dt)
                 position.y += velocity.dy * CGFloat(dt)
-                if position.y <= floorY {
+                if position.y <= updatedFloorY {
                     let impactSpeed = abs(velocity.dy)
-                    position.y = floorY
+                    position.y = updatedFloorY
                     velocity.dy = 0
                     isFalling = false
                     isStraightFall = false
                     isRubberHopAirborne = false
                     triggerRubberSquash(targetX: 1.10, targetY: 0.90)
                     if impactSpeed >= 220 {
-                        emitImpactBurst(at: CGPoint(x: position.x, y: floorY + 4))
+                        emitImpactBurst(at: CGPoint(x: position.x, y: updatedFloorY + 4))
                     }
                 }
             } else {
-                position.y = floorY
+                position.y = updatedFloorY
                 velocity.dy = 0
                 isFalling = false
                 isStraightFall = false
@@ -2502,16 +3011,17 @@ public final class PhysicsEngine {
             isRubberHopAirborne = true
             isMoving = true
             velocity.dy -= Self.gravity * CGFloat(dt)
-            position.x = clampX(position.x + velocity.dx * CGFloat(dt), in: screen)
+            position.x = clampX(position.x + velocity.dx * CGFloat(dt), for: position, in: world)
             position.y += velocity.dy * CGFloat(dt)
+            let postHopFloorY = activeScreen(for: position, in: world).playableFrame.minY
             strideDistance += abs(velocity.dx) * CGFloat(dt)
             rotationRadians = facingRight ? -0.06 : 0.06
             verticalBounceOffset = 0
             stepScaleSpring(dt: dt, targetX: 0.94, targetY: 1.07)
 
-            if position.y <= floorY {
+            if position.y <= postHopFloorY {
                 let impactSpeed = abs(velocity.dy)
-                position.y = floorY
+                position.y = postHopFloorY
                 velocity = .zero
                 isFalling = false
                 isRubberHopAirborne = false
@@ -2520,7 +3030,7 @@ public final class PhysicsEngine {
                 landingSquashRemaining = 0.12
                 landingDustRemaining = 0.08
                 if impactSpeed >= 220 {
-                    emitImpactBurst(at: CGPoint(x: position.x, y: floorY + 4))
+                    emitImpactBurst(at: CGPoint(x: position.x, y: postHopFloorY + 4))
                 }
                 if abs(clampedTargetX - position.x) > 28 {
                     rubberHopPhase = .crouching
@@ -2639,51 +3149,74 @@ public final class PhysicsEngine {
         }
     }
 
-    private func keepGroundedOrOnPerch(dt: TimeInterval, world: WorldState) {
-        let screen = world.screen
-        let playable = screen.playableFrame
+    private func keepGroundedOrOnPerch(
+        dt: TimeInterval,
+        world: WorldState,
+        livePerchedWindowFrame: CGRect? = nil
+    ) {
+        let localScreen = activeScreen(for: position, in: world)
+        let localPlayable = localScreen.playableFrame
 
         if let perchID = activePerchWindowID {
-            if let win = world.windows.first(where: { $0.isTopEdgeVisible && $0.windowID == perchID }),
-               win.appKitFrame.maxY <= playable.maxY - 40,
-               win.appKitFrame.maxY >= playable.minY {
-                let targetY = windowPerchY(for: win, screen: screen)
-                let halfW = characterSize * 0.5
-                let minX: CGFloat
-                let maxX: CGFloat
-                if let spanMin = win.visibleTopSpanMinX,
-                   let spanMax = win.visibleTopSpanMaxX,
-                   spanMin <= spanMax {
-                    let includesLeftEdge = spanMin <= win.appKitFrame.minX + 4
-                    let spanLeft = spanMin + halfW * 0.5
-                    let trafficGuard = win.appKitFrame.minX + 76
-                    let spanRight = spanMax - halfW * 0.5
-                    let safeSpanLeft = includesLeftEdge ? max(spanLeft, min(trafficGuard, spanRight)) : spanLeft
-                    minX = max(playable.minX + halfW, safeSpanLeft)
-                    maxX = min(playable.maxX - halfW, spanRight)
-                } else {
-                    minX = max(playable.minX + halfW, win.appKitFrame.minX + 16)
-                    maxX = min(playable.maxX - halfW, win.appKitFrame.maxX - 16)
+            if let baseWin = world.windows.first(where: { $0.isTopEdgeVisible && $0.windowID == perchID }) {
+                var win = baseWin
+                if let liveFrame = livePerchedWindowFrame {
+                    let shiftX = liveFrame.origin.x - baseWin.appKitFrame.origin.x
+                    win.appKitFrame = liveFrame
+                    if let sMin = win.visibleTopSpanMinX {
+                        win.visibleTopSpanMinX = sMin + shiftX
+                    }
+                    if let sMax = win.visibleTopSpanMaxX {
+                        win.visibleTopSpanMaxX = sMax + shiftX
+                    }
                 }
-                if minX <= maxX {
-                    position.x = min(max(position.x, minX), maxX)
+                let winScreen = activeScreen(
+                    for: CGPoint(x: win.appKitFrame.midX, y: win.appKitFrame.midY),
+                    in: world
+                )
+                let playable = winScreen.playableFrame
+                if win.appKitFrame.maxY <= playable.maxY - 40,
+                   win.appKitFrame.maxY >= playable.minY {
+                    let targetY = windowPerchY(for: win, screen: winScreen)
+                    let halfW = characterSize * 0.5
+                    let minX: CGFloat
+                    let maxX: CGFloat
+                    if let spanMin = win.visibleTopSpanMinX,
+                       let spanMax = win.visibleTopSpanMaxX,
+                       spanMin <= spanMax {
+                        let includesLeftEdge = spanMin <= win.appKitFrame.minX + 4
+                        let spanLeft = spanMin + halfW * 0.5
+                        let trafficGuard = win.appKitFrame.minX + 76
+                        let spanRight = spanMax - halfW * 0.5
+                        let safeSpanLeft = includesLeftEdge ? max(spanLeft, min(trafficGuard, spanRight)) : spanLeft
+                        minX = max(playable.minX + halfW, safeSpanLeft)
+                        maxX = min(playable.maxX - halfW, spanRight)
+                    } else {
+                        minX = max(playable.minX + halfW, win.appKitFrame.minX + 16)
+                        maxX = min(playable.maxX - halfW, win.appKitFrame.maxX - 16)
+                    }
+                    if minX <= maxX {
+                        position.x = min(max(position.x, minX), maxX)
+                    }
+                    position.y = targetY
+                    velocity = .zero
+                    return
                 }
-                position.y = targetY
-                velocity = .zero
-                return
-            } else {
-                // Perched window closed, minimized, or became occluded: straight vertical fall!
-                activePerchWindowID = nil
-                isStraightFall = true
-                isFalling = true
-                velocity = CGVector(dx: 0, dy: -160)
-                rotationRadians = 0
-                stepStraightFall(dt: dt, world: world, allowWindowPerch: true)
-                return
             }
+            // Perched window closed, minimized, or became occluded: straight vertical fall!
+            activePerchWindowID = nil
+            perchHasArrived = false
+            perchPatrolTargetX = nil
+            isRooftopPatrolling = false
+            isStraightFall = true
+            isFalling = true
+            velocity = CGVector(dx: 0, dy: -160)
+            rotationRadians = 0
+            stepStraightFall(dt: dt, world: world, allowWindowPerch: true)
+            return
         }
 
-        let floorY = playable.minY
+        let floorY = localPlayable.minY
         if position.y > floorY + 2 {
             isStraightFall = true
             isFalling = true
@@ -2693,7 +3226,7 @@ public final class PhysicsEngine {
             return
         }
 
-        position.x = clampX(position.x, in: screen)
+        position.x = clampX(position.x, for: position, in: world)
         position.y = floorY
         velocity = .zero
     }
@@ -2737,6 +3270,11 @@ public final class PhysicsEngine {
                 isFalling = false
                 isStraightFall = false
                 activePerchWindowID = landing.windowID
+                if landing.windowID != nil {
+                    perchHasArrived = true
+                    perchPatrolTargetX = nil
+                    perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
+                }
                 triggerRubberSquash(targetX: 1.10, targetY: 0.90)
                 isLandingSquash = true
                 landingSquashRemaining = 0.14
@@ -2750,7 +3288,6 @@ public final class PhysicsEngine {
     }
 
     private func stepGravityDrop(dt: TimeInterval, world: WorldState, allowWindowPerch: Bool) {
-        let screen = world.screen
         let prevY = position.y
         let landing = landingSurface(
             at: position,
@@ -2762,7 +3299,7 @@ public final class PhysicsEngine {
 
         velocity.dy -= Self.gravity * dt
         velocity.dx *= pow(0.08, dt)
-        position.x = clampX(position.x + velocity.dx * dt, in: screen)
+        position.x = clampX(position.x + velocity.dx * dt, for: position, in: world)
         position.y += velocity.dy * dt
 
         if position.y <= landing.y {
@@ -2785,6 +3322,11 @@ public final class PhysicsEngine {
                 isFalling = false
                 isStraightFall = false
                 activePerchWindowID = landing.windowID
+                if landing.windowID != nil {
+                    perchHasArrived = true
+                    perchPatrolTargetX = nil
+                    perchPatrolWaitRemaining = TimeInterval.random(in: 2.2...3.8)
+                }
                 triggerRubberSquash(targetX: 1.10, targetY: 0.90)
                 isLandingSquash = true
                 landingSquashRemaining = 0.14
@@ -2844,7 +3386,7 @@ public final class PhysicsEngine {
         }
 
         // Smoothly follow cursor along screen floor only (never walk off a window perch)
-        let playable = world.screen.playableFrame
+        let playable = activeScreen(for: position, in: world).playableFrame
         guard activePerchWindowID == nil, abs(position.y - playable.minY) <= 2.5 else {
             isFollowingCursor = false
             return
@@ -2856,7 +3398,7 @@ public final class PhysicsEngine {
         }
 
         let sideOffset: CGFloat = position.x < effectiveMouse.x ? -55 : 55
-        let targetX = clampX(effectiveMouse.x + sideOffset, in: world.screen)
+        let targetX = clampX(effectiveMouse.x + sideOffset, for: position, in: world)
         let moveDX = targetX - position.x
 
         if !isFollowingCursor {
@@ -2988,6 +3530,11 @@ public final class PhysicsEngine {
         isRubberHopCrouching = false
         isRubberHopAirborne = false
         isPlayfulStretching = false
+        isRooftopPatrolling = false
+        isWindowEdgePeeking = false
+        windowEdgePeekSide = nil
+        isDodgingCursor = false
+        isWindowDragRiding = false
     }
 
     private func emitImpactBurst(at point: CGPoint) {
@@ -3230,6 +3777,20 @@ public final class PhysicsEngine {
         return CGPoint(x: x, y: max(playable.minY, y))
     }
 
+    private func sideEdgePeekTarget(for window: WindowInfo, side: ScreenSide, in world: WorldState) -> CGPoint {
+        let wf = window.appKitFrame
+        let winScreen = activeScreen(for: CGPoint(x: wf.midX, y: wf.midY), in: world)
+        let playable = winScreen.playableFrame
+        let rawX: CGFloat = (side == .left)
+            ? (wf.minX - characterSize * 0.26)
+            : (wf.maxX + characterSize * 0.26)
+        let targetX = clampX(rawX, for: CGPoint(x: wf.midX, y: wf.midY), in: world)
+        let rawY = wf.minY + wf.height * 0.62 - characterSize * 0.5
+        let maxY = max(playable.minY, playable.maxY - characterSize)
+        let targetY = min(max(rawY, playable.minY), maxY)
+        return CGPoint(x: targetX, y: targetY)
+    }
+
     private func landingSurface(
         at point: CGPoint,
         prevY: CGFloat,
@@ -3237,7 +3798,7 @@ public final class PhysicsEngine {
         allowWindowPerch: Bool,
         visibleOnly: Bool = true
     ) -> (y: CGFloat, windowID: UInt32?) {
-        let playable = world.screen.playableFrame
+        let playable = activeScreen(for: point, in: world).playableFrame
         let floorY = playable.minY
         var bestY = floorY
         var bestWindowID: UInt32?
@@ -3246,23 +3807,275 @@ public final class PhysicsEngine {
             return (floorY, nil)
         }
 
-        let topLimit = playable.maxY - 40
         for window in world.windows {
             if visibleOnly && !window.isTopEdgeVisible { continue }
             let wf = window.appKitFrame
+            let winPlayable = activeScreen(for: CGPoint(x: wf.midX, y: wf.midY), in: world).playableFrame
+            let topLimit = winPlayable.maxY - 40
             let spanMin = window.visibleTopSpanMinX ?? wf.minX
             let spanMax = window.visibleTopSpanMaxX ?? wf.maxX
             let minX = spanMin + 12
             let maxX = spanMax - 12
             guard minX <= maxX, point.x >= minX && point.x <= maxX else { continue }
             let surfaceY = wf.maxY
-            if surfaceY <= topLimit && surfaceY >= floorY && prevY >= surfaceY - 8 && surfaceY > bestY {
+            if surfaceY <= topLimit && surfaceY >= winPlayable.minY && prevY >= surfaceY - 8 && surfaceY > bestY {
                 bestY = surfaceY
                 bestWindowID = window.windowID
             }
         }
 
         return (bestY, bestWindowID)
+    }
+
+    // MARK: - Multi-Monitor, Window-Drag Riding & Ground Shadow Helpers
+
+    private func activeScreen(for point: CGPoint, in world: WorldState) -> ScreenGeometry {
+        if let exact = world.allScreens.first(where: { $0.frame.contains(point) }) {
+            return exact
+        }
+        if let inclusive = world.allScreens.first(where: {
+            point.x >= $0.frame.minX && point.x <= $0.frame.maxX
+                && point.y >= $0.frame.minY && point.y <= $0.frame.maxY
+        }) {
+            return inclusive
+        }
+        var bestScreen = world.screen
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        for screen in world.allScreens {
+            let f = screen.frame
+            let dx = max(f.minX - point.x, 0, point.x - f.maxX)
+            let dy = max(f.minY - point.y, 0, point.y - f.maxY)
+            let distSq = dx * dx + dy * dy
+            if distSq < bestScore {
+                bestScore = distSq
+                bestScreen = screen
+            }
+        }
+        return bestScreen
+    }
+
+    private func horizontalSpan(for point: CGPoint, in world: WorldState) -> (minX: CGFloat, maxX: CGFloat) {
+        let anchor = activeScreen(for: point, in: world)
+        let sorted = world.allScreens.sorted {
+            if $0.frame.minX != $1.frame.minX {
+                return $0.frame.minX < $1.frame.minX
+            }
+            return $0.frame.minY < $1.frame.minY
+        }
+        guard let anchorIndex = sorted.firstIndex(where: { $0 == anchor }) else {
+            return (anchor.playableFrame.minX, anchor.playableFrame.maxX)
+        }
+
+        func yBandsOverlap(_ a: ScreenGeometry, _ b: ScreenGeometry) -> Bool {
+            min(a.frame.maxY, b.frame.maxY) > max(a.frame.minY, b.frame.minY)
+        }
+
+        func areContiguous(_ left: ScreenGeometry, _ right: ScreenGeometry) -> Bool {
+            guard yBandsOverlap(left, right) else { return false }
+            return abs(left.frame.maxX - right.frame.minX) <= 8 || left.frame.intersects(right.frame)
+        }
+
+        var minX = anchor.playableFrame.minX
+        var maxX = anchor.playableFrame.maxX
+
+        var leftCurrent = anchor
+        if anchorIndex > 0 {
+            for idx in stride(from: anchorIndex - 1, through: 0, by: -1) {
+                let candidate = sorted[idx]
+                if areContiguous(candidate, leftCurrent) {
+                    minX = min(minX, candidate.playableFrame.minX)
+                    leftCurrent = candidate
+                } else if candidate.frame.maxX < leftCurrent.frame.minX - 8 {
+                    break
+                }
+            }
+        }
+
+        var rightCurrent = anchor
+        if anchorIndex + 1 < sorted.count {
+            for idx in (anchorIndex + 1)..<sorted.count {
+                let candidate = sorted[idx]
+                if areContiguous(rightCurrent, candidate) {
+                    maxX = max(maxX, candidate.playableFrame.maxX)
+                    rightCurrent = candidate
+                } else if candidate.frame.minX > rightCurrent.frame.maxX + 8 {
+                    break
+                }
+            }
+        }
+
+        return (minX, maxX)
+    }
+
+    private func recoverFromUnpluggedScreenIfNeeded(intent: CompanionIntent, world: WorldState) {
+        guard !isDragging,
+              !isHiddenOffscreen,
+              intent != .stealthHide,
+              intent != .fleeOffscreen,
+              intent != .peekBackIn else {
+            return
+        }
+        let insideAnyScreen = world.allScreens.contains { screen in
+            let f = screen.frame
+            return position.x >= f.minX - 2 && position.x <= f.maxX + 2
+                && position.y >= f.minY - 2 && position.y <= f.maxY + 2
+        }
+        guard !insideAnyScreen else { return }
+
+        activeScreenGeometry = world.screen
+        let playable = world.screen.playableFrame
+        let halfW = characterSize * 0.5
+        let minX = playable.minX + halfW
+        let maxX = playable.maxX - halfW
+        let clampedX = minX <= maxX ? min(max(position.x, minX), maxX) : playable.midX
+        let maxY = max(playable.minY, playable.maxY - characterSize * 0.8)
+        let clampedY = min(max(position.y, playable.minY), maxY)
+        position = CGPoint(x: clampedX, y: clampedY)
+    }
+
+    private func updateWindowDragRiding(
+        dt: TimeInterval,
+        world: WorldState,
+        livePerchedWindowFrame: CGRect?
+    ) {
+        if windowShakeDecayTimer > 0 {
+            windowShakeDecayTimer = max(0, windowShakeDecayTimer - dt)
+            if windowShakeDecayTimer == 0 {
+                windowShakeReversals = 0
+                lastWindowDragDirX = 0
+            }
+        }
+
+        guard let perchID = activePerchWindowID else {
+            lastTrackedWindowID = nil
+            lastTrackedWindowFrame = nil
+            isWindowDragRiding = false
+            return
+        }
+
+        let currentFrame = livePerchedWindowFrame
+            ?? world.windows.first(where: { $0.windowID == perchID })?.appKitFrame
+
+        var didShakeOff = false
+        isWindowDragRiding = false
+
+        if lastTrackedWindowID == perchID,
+           let prevFrame = lastTrackedWindowFrame,
+           let liveFrame = currentFrame {
+            let dx = liveFrame.origin.x - prevFrame.origin.x
+            let dy = liveFrame.origin.y - prevFrame.origin.y
+
+            if abs(dx) > 0.4 || abs(dy) > 0.4 {
+                position.x += dx
+                position.y += dy
+                if let patrolX = perchPatrolTargetX {
+                    perchPatrolTargetX = patrolX + dx
+                }
+
+                let moveDT = max(dt, 1.0 / 60.0)
+                let winVX = dx / CGFloat(moveDT)
+                let winVY = dy / CGFloat(moveDT)
+                let winSpeed = hypot(winVX, winVY)
+
+                isWindowDragRiding = true
+                rotationRadians = min(max(-winVX * 0.00032, -0.26), 0.26)
+                triggerRubberSquash(targetX: 1.07, targetY: 0.93)
+
+                if abs(dx) >= 8 {
+                    let dirX: CGFloat = dx > 0 ? 1 : -1
+                    if lastWindowDragDirX != 0 && dirX != lastWindowDragDirX {
+                        windowShakeReversals += 1
+                    }
+                    lastWindowDragDirX = dirX
+                    windowShakeDecayTimer = 0.65
+                }
+
+                if windowShakeReversals >= 3 || winSpeed >= 1350 {
+                    activePerchWindowID = nil
+                    lastTrackedWindowID = nil
+                    lastTrackedWindowFrame = nil
+                    isWindowDragRiding = false
+                    windowShakeReversals = 0
+                    lastWindowDragDirX = 0
+                    perchHasArrived = false
+                    perchPatrolTargetX = nil
+                    isRooftopPatrolling = false
+
+                    isThrown = true
+                    isFalling = true
+                    isStraightFall = false
+                    velocity = CGVector(
+                        dx: min(max(winVX * 0.55, -900), 900),
+                        dy: max(320, min(680, abs(winVX) * 0.30 + max(0, winVY * 0.4)))
+                    )
+                    if abs(velocity.dx) > 20 {
+                        facingRight = velocity.dx >= 0
+                    }
+                    emitImpactBurst(at: CGPoint(x: position.x, y: position.y + characterSize * 0.4))
+                    triggerRubberSquash(targetX: 0.88, targetY: 1.14)
+                    didShakeOff = true
+                }
+            }
+        }
+
+        if !didShakeOff {
+            lastTrackedWindowID = activePerchWindowID
+            lastTrackedWindowFrame = currentFrame
+        }
+    }
+
+    private func updateShadowSurfaceY(
+        intent: CompanionIntent,
+        world: WorldState,
+        livePerchedWindowFrame: CGRect? = nil
+    ) {
+        if isHiddenOffscreen
+            || opacity <= 0.01
+            || isNotchPeekActive
+            || isMenuBarPlayHanging
+            || isWallClinging
+            || isWallClimbing
+            || isWindowEdgePeeking {
+            shadowSurfaceY = nil
+            return
+        }
+
+        switch intent {
+        case .warnLowBattery,
+             .warnCriticalBattery,
+             .networkLost,
+             .perchOnSearchBar,
+             .stealthHide,
+             .fleeOffscreen:
+            shadowSurfaceY = nil
+            return
+        default:
+            break
+        }
+
+        var bestY = activeScreenGeometry.playableFrame.minY
+        for window in world.windows {
+            guard window.isTopEdgeVisible else { continue }
+            let wf = (activePerchWindowID == window.windowID)
+                ? (livePerchedWindowFrame ?? window.appKitFrame)
+                : window.appKitFrame
+            let minX = wf.minX + 12
+            let maxX = wf.maxX - 12
+            guard minX <= maxX, position.x >= minX && position.x <= maxX else { continue }
+            if wf.maxY <= position.y + 6 && wf.maxY > bestY {
+                bestY = wf.maxY
+            }
+        }
+        shadowSurfaceY = bestY
+    }
+
+    private func clampX(_ x: CGFloat, for point: CGPoint, in world: WorldState) -> CGFloat {
+        let span = horizontalSpan(for: point, in: world)
+        let halfW = characterSize * 0.5
+        let minX = span.minX + halfW
+        let maxX = span.maxX - halfW
+        guard minX <= maxX else { return (span.minX + span.maxX) * 0.5 }
+        return min(max(x, minX), maxX)
     }
 
     private func clampX(_ x: CGFloat, in screen: ScreenGeometry) -> CGFloat {

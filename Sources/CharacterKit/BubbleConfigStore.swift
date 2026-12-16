@@ -6,10 +6,12 @@ import MacAndChibiCore
 /// Loads bundled character bubble phrases, merges per-key user overrides from Application Support,
 /// and live-reloads changes via `DispatchSource`.
 public final class BubbleConfigStore: @unchecked Sendable {
-    public let userOverrideURL: URL
+    public private(set) var userOverrideURL: URL
+    public private(set) var lastLoadError: String?
 
     private let fileManager: FileManager
     private let watchUserOverrides: Bool
+    private let usesManagedDefaultPath: Bool
     private let lock = NSLock()
     private let watchQueue = DispatchQueue(label: "com.macandchibi.bubbleConfigWatcher", qos: .utility)
 
@@ -21,13 +23,23 @@ public final class BubbleConfigStore: @unchecked Sendable {
     private var onReload: (@Sendable ([String: [String]]) -> Void)?
     private var isClosed = false
 
-    /// Default user-editable override path at `~/Library/Application Support/MacAndChibi/bubbles.json`.
-    public static func defaultUserConfigURL(fileManager: FileManager = .default) -> URL {
+    /// Default user-editable override path at `~/Library/Application Support/MacAndChibi/bubbles.json`
+    /// for Luffy, or `bubbles_<characterID>.json` for other character packs.
+    public static func defaultUserConfigURL(
+        characterID: String,
+        fileManager: FileManager = .default
+    ) -> URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let filename = characterID == "luffy" ? "bubbles.json" : "bubbles_\(characterID).json"
         return appSupport
             .appendingPathComponent("MacAndChibi", isDirectory: true)
-            .appendingPathComponent("bubbles.json", isDirectory: false)
+            .appendingPathComponent(filename, isDirectory: false)
+    }
+
+    /// Default user-editable override path at `~/Library/Application Support/MacAndChibi/bubbles.json`.
+    public static func defaultUserConfigURL(fileManager: FileManager = .default) -> URL {
+        defaultUserConfigURL(characterID: "luffy", fileManager: fileManager)
     }
 
     public convenience init(
@@ -40,6 +52,7 @@ public final class BubbleConfigStore: @unchecked Sendable {
         self.init(
             defaultConfigURL: pack.defaultBubblesURL(),
             overrideURL: overrideURL,
+            characterID: pack.id,
             watchUserOverrides: watchUserOverrides,
             fileManager: fileManager,
             onReload: onReload
@@ -49,12 +62,14 @@ public final class BubbleConfigStore: @unchecked Sendable {
     public init(
         defaultConfigURL: URL? = nil,
         overrideURL: URL? = nil,
+        characterID: String = "luffy",
         watchUserOverrides: Bool = true,
         fileManager: FileManager = .default,
         onReload: (@Sendable ([String: [String]]) -> Void)? = nil
     ) {
         self.defaultConfigURL = defaultConfigURL
-        self.userOverrideURL = (overrideURL ?? Self.defaultUserConfigURL(fileManager: fileManager)).standardizedFileURL
+        self.usesManagedDefaultPath = (overrideURL == nil)
+        self.userOverrideURL = (overrideURL ?? Self.defaultUserConfigURL(characterID: characterID, fileManager: fileManager)).standardizedFileURL
         self.watchUserOverrides = watchUserOverrides
         self.fileManager = fileManager
         self.onReload = onReload
@@ -82,33 +97,45 @@ public final class BubbleConfigStore: @unchecked Sendable {
         return performReload(notify: true)
     }
 
-    /// Updates the bundled default `bubbles.json` from a `CharacterPack` and reloads.
+    /// Updates the bundled default `bubbles.json` from a `CharacterPack`, switches the managed
+    /// per-character user override file if needed, and reloads.
     @discardableResult
     public func loadDefaults(from pack: any CharacterPack) -> [String: [String]] {
-        setDefaultConfigURL(pack.defaultBubblesURL())
+        var oldWatcher: DispatchSourceFileSystemObject?
+        lock.lock()
+        if usesManagedDefaultPath {
+            let nextOverrideURL = Self.defaultUserConfigURL(characterID: pack.id, fileManager: fileManager).standardizedFileURL
+            if nextOverrideURL != userOverrideURL {
+                userOverrideURL = nextOverrideURL
+                pendingWatchWorkItem?.cancel()
+                pendingWatchWorkItem = nil
+                oldWatcher = fileWatcher
+                fileWatcher = nil
+            }
+        }
+        lock.unlock()
+        oldWatcher?.cancel()
+        return setDefaultConfigURL(pack.defaultBubblesURL())
     }
 
     /// Ensures `userOverrideURL` exists on disk (seeded from bundled defaults if missing) and starts watching it.
     @discardableResult
     public func ensureEditableUserConfigExists() -> URL {
-        let parentDir = userOverrideURL.deletingLastPathComponent()
-        try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        lock.lock()
+        let overrideURL = userOverrideURL
+        let currentDefaultURL = defaultConfigURL
+        let cachedDefaults = defaultPhrases
+        lock.unlock()
 
-        if !fileManager.fileExists(atPath: userOverrideURL.path) {
-            lock.lock()
-            let currentDefaultURL = defaultConfigURL
-            let cachedDefaults = defaultPhrases
-            lock.unlock()
-
-            if let currentDefaultURL,
-               let data = try? Data(contentsOf: currentDefaultURL) {
-                try? data.write(to: userOverrideURL, options: .atomic)
-            } else if !cachedDefaults.isEmpty,
-                      let data = Self.encodePrettyJSON(cachedDefaults) {
-                try? data.write(to: userOverrideURL, options: .atomic)
-            } else if let emptyData = "{}\n".data(using: .utf8) {
-                try? emptyData.write(to: userOverrideURL, options: .atomic)
-            }
+        if !fileManager.fileExists(atPath: overrideURL.path) {
+            writeDefaultsAtomically(
+                to: overrideURL,
+                defaultURL: currentDefaultURL,
+                cachedDefaults: cachedDefaults
+            )
+        } else {
+            let parentDir = overrideURL.deletingLastPathComponent()
+            try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
         }
 
         lock.lock()
@@ -117,7 +144,32 @@ public final class BubbleConfigStore: @unchecked Sendable {
         }
         lock.unlock()
 
-        return userOverrideURL
+        return overrideURL
+    }
+
+    /// Overwrites `userOverrideURL` atomically with bundled defaults, clears `lastLoadError`, and reloads.
+    @discardableResult
+    public func resetUserOverridesToDefaults() -> [String: [String]] {
+        lock.lock()
+        let currentDefaultURL = defaultConfigURL
+        let cachedDefaults = defaultPhrases
+        let overrideURL = userOverrideURL
+        pendingWatchWorkItem?.cancel()
+        pendingWatchWorkItem = nil
+        let oldWatcher = fileWatcher
+        fileWatcher = nil
+        lastLoadError = nil
+        lock.unlock()
+
+        oldWatcher?.cancel()
+
+        writeDefaultsAtomically(
+            to: overrideURL,
+            defaultURL: currentDefaultURL,
+            cachedDefaults: cachedDefaults
+        )
+
+        return performReload(notify: true)
     }
 
     /// Reloads bundled defaults and merges any user override keys on top.
@@ -167,28 +219,35 @@ public final class BubbleConfigStore: @unchecked Sendable {
         lock.lock()
         let currentDefaultURL = defaultConfigURL
         let previousDefaults = defaultPhrases
+        let overrideURL = userOverrideURL
         lock.unlock()
 
         let loadedDefaults = Self.loadDictionary(from: currentDefaultURL, fileManager: fileManager)
         let resolvedDefaults = loadedDefaults ?? (currentDefaultURL == nil ? [:] : previousDefaults)
 
-        let overrideExists = fileManager.fileExists(atPath: userOverrideURL.path)
-        let loadedOverrides = Self.loadDictionary(from: userOverrideURL, fileManager: fileManager)
+        let overrideExists = fileManager.fileExists(atPath: overrideURL.path)
+        let loadedOverrides = Self.loadDictionary(from: overrideURL, fileManager: fileManager)
 
         var merged = resolvedDefaults
+        let reloadError: String?
         if let loadedOverrides {
             for (key, phrases) in loadedOverrides {
                 merged[key] = phrases
             }
+            reloadError = nil
         } else if overrideExists {
             // Preserve valid defaults when the user is mid-edit or has temporarily invalid JSON.
             merged = resolvedDefaults
+            reloadError = "Invalid JSON in \(overrideURL.lastPathComponent); using defaults."
+        } else {
+            reloadError = nil
         }
 
         let callback: (@Sendable ([String: [String]]) -> Void)?
         lock.lock()
         defaultPhrases = resolvedDefaults
         mergedPhrases = merged
+        lastLoadError = reloadError
         if watchUserOverrides {
             startWatchingIfNeededLocked()
         }
@@ -197,6 +256,25 @@ public final class BubbleConfigStore: @unchecked Sendable {
 
         callback?(merged)
         return merged
+    }
+
+    private func writeDefaultsAtomically(
+        to overrideURL: URL,
+        defaultURL: URL?,
+        cachedDefaults: [String: [String]]
+    ) {
+        let parentDir = overrideURL.deletingLastPathComponent()
+        try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        if let defaultURL,
+           let data = try? Data(contentsOf: defaultURL) {
+            try? data.write(to: overrideURL, options: .atomic)
+        } else if !cachedDefaults.isEmpty,
+                  let data = Self.encodePrettyJSON(cachedDefaults) {
+            try? data.write(to: overrideURL, options: .atomic)
+        } else if let emptyData = "{}\n".data(using: .utf8) {
+            try? emptyData.write(to: overrideURL, options: .atomic)
+        }
     }
 
     private func startWatchingIfNeededLocked() {

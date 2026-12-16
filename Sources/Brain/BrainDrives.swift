@@ -162,6 +162,11 @@ public struct BrainDrives: Sendable, Equatable {
                 sleepiness = Self.clamped(sleepiness - 0.20)
                 focusRespect = Self.clamped(focusRespect - 0.10)
 
+            case .userCursorApproachedFast:
+                playfulness = Self.clamped(playfulness + 0.12 * min(playfulnessBias, 1.6))
+                sleepiness = Self.clamped(sleepiness - 0.15)
+                focusRespect = Self.clamped(focusRespect - 0.08)
+
             case .userDragStarted:
                 playfulness = Self.clamped(playfulness + 0.08 * min(playfulnessBias, 1.5))
                 sleepiness = Self.clamped(sleepiness - 0.15)

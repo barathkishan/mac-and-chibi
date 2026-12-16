@@ -50,6 +50,7 @@ public enum CompanionIntent: Sendable, Equatable {
     case suggestBreak
     case sleepyNightMood
     case peekFromNotch
+    case peekFromWindowEdge(WindowInfo, side: ScreenSide)
     case remoteClipboardCaught
     case perchOnSearchBar(CGRect)
     case reactVolumeLoud
@@ -60,6 +61,7 @@ public enum CompanionIntent: Sendable, Equatable {
     case photobombPose
     case reactCapsLockYelling
     case teaseCursor(target: CGPoint)
+    case dodgeCursor(awayFrom: CGPoint)
     case clipboardCaught
     case doubleClickReact
     case dangling

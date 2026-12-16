@@ -212,6 +212,7 @@ final class CharacterPackTests: XCTestCase {
             .suggestBreak,
             .sleepyNightMood,
             .peekFromNotch,
+            .peekFromWindowEdge(dummyWindow, side: .right),
             .remoteClipboardCaught,
             .perchOnSearchBar(dummySearchBar),
             .reactVolumeLoud,
@@ -224,6 +225,7 @@ final class CharacterPackTests: XCTestCase {
             .photobombPose,
             .reactCapsLockYelling,
             .teaseCursor(target: CGPoint(x: 120, y: 200)),
+            .dodgeCursor(awayFrom: CGPoint(x: 300, y: 120)),
             .clipboardCaught,
             .doubleClickReact,
             .dangling
@@ -348,6 +350,18 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertTrue(tease.usesRubberArm)
         XCTAssertEqual(tease.particle, .boopPop)
         XCTAssertEqual(tease.bubbleKey, "teaseCursor")
+
+        let edgePeek = pack.presentation(for: .peekFromWindowEdge(dummyWindow, side: .right))
+        XCTAssertEqual(edgePeek.frames, [.search_hang_0, .search_hang_1])
+        XCTAssertTrue(edgePeek.usesRubberArm)
+        XCTAssertEqual(edgePeek.particle, .none)
+        XCTAssertNil(edgePeek.bubbleKey)
+
+        let dodge = pack.presentation(for: .dodgeCursor(awayFrom: CGPoint(x: 300, y: 120)))
+        XCTAssertEqual(dodge.frames, [.somersault_joy, .catch_happy])
+        XCTAssertFalse(dodge.loopAnimation)
+        XCTAssertEqual(dodge.particle, .none)
+        XCTAssertNil(dodge.bubbleKey)
 
         // Verify Gear 2 + rare Gear 5 easter egg + key spatial/timing behaviors
         XCTAssertEqual(
@@ -551,6 +565,35 @@ final class CharacterPackTests: XCTestCase {
         // Persisted choice survives creating a fresh CharacterRegistry instance
         let restored = CharacterRegistry(packs: [luffy, zoro], userDefaults: defaults)
         XCTAssertEqual(restored.activePack.id, "zoro")
+    }
+
+    func testBubbleConfigStoreResetErrorTrackingAndPerCharacterDefaultURLs() throws {
+        XCTAssertTrue(
+            BubbleConfigStore.defaultUserConfigURL(characterID: "luffy").path
+                .hasSuffix("/Library/Application Support/MacAndChibi/bubbles.json")
+        )
+        XCTAssertTrue(
+            BubbleConfigStore.defaultUserConfigURL(characterID: "other").path
+                .hasSuffix("/Library/Application Support/MacAndChibi/bubbles_other.json")
+        )
+
+        let pack = LuffyCharacterPack()
+        let tempDir = try makeTempDirectory()
+        let overrideURL = tempDir.appendingPathComponent("bubbles.json")
+        let store = BubbleConfigStore(pack: pack, overrideURL: overrideURL, watchUserOverrides: false)
+        _ = store.ensureEditableUserConfigExists()
+
+        // Invalid JSON sets lastLoadError while preserving defaults cleanly
+        try "{ broken json".write(to: overrideURL, atomically: true, encoding: .utf8)
+        _ = store.reload()
+        XCTAssertNotNil(store.lastLoadError)
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Hungry...")
+
+        // Reset restores clean valid defaults and clears lastLoadError
+        let resetMap = store.resetUserOverridesToDefaults()
+        XCTAssertNil(store.lastLoadError)
+        XCTAssertEqual(resetMap["warnLowBattery"], ["Hungry..."])
+        XCTAssertEqual(store.phrase(for: "warnLowBattery"), "Hungry...")
     }
 }
 

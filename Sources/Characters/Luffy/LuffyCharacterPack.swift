@@ -309,6 +309,14 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 frameInterval: 0.65,
                 isUpsideDownNotch: true
             )
+        case .peekFromWindowEdge:
+            return IntentPresentation(
+                primarySprite: .search_hang_0,
+                frames: [.search_hang_0, .search_hang_1],
+                frameInterval: 0.70,
+                particle: .none,
+                usesRubberArm: true
+            )
         case .remoteClipboardCaught:
             return IntentPresentation(
                 primarySprite: .phone_look_up,
@@ -387,6 +395,14 @@ public struct LuffyCharacterPack: CharacterPack, Equatable {
                 particle: .boopPop,
                 bubbleKey: "teaseCursor",
                 usesRubberArm: true,
+                loopAnimation: false
+            )
+        case .dodgeCursor:
+            return IntentPresentation(
+                primarySprite: .somersault_joy,
+                frames: [.somersault_joy, .catch_happy],
+                frameInterval: 0.36,
+                particle: .none,
                 loopAnimation: false
             )
         case .clipboardCaught:

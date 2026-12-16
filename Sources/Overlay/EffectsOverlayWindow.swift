@@ -253,7 +253,12 @@ private final class EffectsCanvasView: NSView {
     var rubberArmStart: CGPoint?
     var rubberArmEnd: CGPoint?
     var characterSize: CGFloat = 68
+    var traversalStyle: TraversalStyle = .rubberSlingshot
     var particles: [EffectParticle] = []
+
+    private var characterBottomCenter: CGPoint = .zero
+    private var localShadowY: CGFloat?
+    private var isEffectsHidden: Bool = false
 
     private var animationTime: TimeInterval = 0
     private var spawnAccumulator: TimeInterval = 0
@@ -320,10 +325,16 @@ private final class EffectsCanvasView: NSView {
         isDragHoveringContent: Bool,
         isClipboardCaughtSignal: Bool,
         impactBurstNonce: UInt64 = 0,
-        localImpactPoint: CGPoint? = nil
+        localImpactPoint: CGPoint? = nil,
+        localShadowY: CGFloat? = nil,
+        traversalStyle: TraversalStyle = .rubberSlingshot
     ) {
         self.animationTime += max(0, dt)
         self.characterSize = characterSize
+        self.characterBottomCenter = characterLocalBottomCenter
+        self.localShadowY = isHidden ? nil : localShadowY
+        self.isEffectsHidden = isHidden
+        self.traversalStyle = traversalStyle
         self.rubberArmStart = isHidden ? nil : rubberArmLocalStart
         self.rubberArmEnd = isHidden ? nil : rubberArmLocalEnd
 
@@ -782,6 +793,9 @@ private final class EffectsCanvasView: NSView {
 
     private func computeActiveEffectsBounds() -> CGRect {
         var rect = CGRect.null
+        if let shadow = groundShadowGeometry() {
+            rect = rect.union(shadow.outer.insetBy(dx: -2, dy: -2))
+        }
         if let start = rubberArmStart, let end = rubberArmEnd {
             let length = hypot(end.x - start.x, end.y - start.y)
             let whipAmp = min(20.0, max(3.5, length * 0.085))
@@ -839,6 +853,10 @@ private final class EffectsCanvasView: NSView {
         defer { context.restoreGraphicsState() }
         context.shouldAntialias = true
 
+        if let shadow = groundShadowGeometry() {
+            drawGroundShadow(shadow)
+        }
+
         if isDragHoveringContent {
             drawDragHoverAnticipation(anchor: dragHoverAnchor, size: characterSize)
         }
@@ -848,7 +866,14 @@ private final class EffectsCanvasView: NSView {
         }
 
         if let start = rubberArmStart, let end = rubberArmEnd {
-            drawRubberArm(from: start, to: end)
+            switch traversalStyle {
+            case .rubberSlingshot:
+                drawRubberArm(from: start, to: end)
+            case .dashJump:
+                drawDashJumpStreak(from: start, to: end)
+            case .floatGlide:
+                drawFloatGlideRibbons(from: start, to: end)
+            }
         }
 
         if isParcelActive && parcelElapsed <= Self.parcelArcDuration {
@@ -941,6 +966,180 @@ private final class EffectsCanvasView: NSView {
         NSColor.white.withAlphaComponent(0.72 * alpha).setStroke()
         innerRing.lineWidth = 1.5
         innerRing.stroke()
+    }
+
+    private func groundShadowGeometry() -> (outer: CGRect, inner: CGRect, heightFactor: CGFloat)? {
+        guard !isEffectsHidden, let shadowY = localShadowY else { return nil }
+        let heightAbove = max(0, characterBottomCenter.y - shadowY)
+        let heightFactor = max(0.0, 1.0 - heightAbove / 260.0)
+        guard heightFactor > 0.02 else { return nil }
+
+        let width = characterSize * (0.18 + 0.38 * heightFactor)
+        let height = max(3.5, width * 0.24)
+        let centerX = characterBottomCenter.x
+        let centerY = shadowY - 1.5
+
+        let outer = CGRect(
+            x: centerX - width * 0.5,
+            y: centerY - height * 0.5,
+            width: width,
+            height: height
+        )
+        let innerWidth = width * 0.62
+        let innerHeight = max(2.2, height * 0.58)
+        let inner = CGRect(
+            x: centerX - innerWidth * 0.5,
+            y: centerY - innerHeight * 0.5,
+            width: innerWidth,
+            height: innerHeight
+        )
+        return (outer: outer, inner: inner, heightFactor: heightFactor)
+    }
+
+    private func drawGroundShadow(_ shadow: (outer: CGRect, inner: CGRect, heightFactor: CGFloat)) {
+        NSColor.black.withAlphaComponent(0.18 * shadow.heightFactor).setFill()
+        NSBezierPath(ovalIn: shadow.outer).fill()
+
+        NSColor.black.withAlphaComponent(0.26 * shadow.heightFactor).setFill()
+        NSBezierPath(ovalIn: shadow.inner).fill()
+    }
+
+    private func drawDashJumpStreak(from start: CGPoint, to end: CGPoint) {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length > 2 else { return }
+
+        let ux = dx / length
+        let uy = dy / length
+        let nx = -uy
+        let ny = ux
+
+        let outerColor = NSColor(calibratedRed: 0.12, green: 0.85, blue: 0.64, alpha: 0.82)
+        let coreColor = NSColor(calibratedRed: 0.94, green: 0.99, blue: 1.0, alpha: 0.94)
+
+        func taperedRibbonPath(from p0: CGPoint, to p1: CGPoint, startHalfWidth: CGFloat, endHalfWidth: CGFloat) -> NSBezierPath {
+            let path = NSBezierPath()
+            path.move(to: CGPoint(x: p0.x + nx * startHalfWidth, y: p0.y + ny * startHalfWidth))
+            path.line(to: CGPoint(x: p1.x + nx * endHalfWidth, y: p1.y + ny * endHalfWidth))
+            path.line(to: CGPoint(x: p1.x - nx * endHalfWidth, y: p1.y - ny * endHalfWidth))
+            path.line(to: CGPoint(x: p0.x - nx * startHalfWidth, y: p0.y - ny * startHalfWidth))
+            path.close()
+            return path
+        }
+
+        // Outer emerald-teal flash-step wedge tapering from start to end
+        let outerHalfW = max(5.2, characterSize * 0.105)
+        let outerPath = taperedRibbonPath(from: start, to: end, startHalfWidth: outerHalfW, endHalfWidth: 0.8)
+        outerColor.setFill()
+        outerPath.fill()
+
+        // Secondary flanking anime speed lines
+        for side: CGFloat in [-1, 1] {
+            let lateral = side * max(7.0, characterSize * 0.15)
+            let p0 = CGPoint(x: start.x + dx * 0.12 + nx * lateral, y: start.y + dy * 0.12 + ny * lateral)
+            let p1 = CGPoint(x: start.x + dx * 0.88 + nx * (lateral * 0.35), y: start.y + dy * 0.88 + ny * (lateral * 0.35))
+            let linePath = NSBezierPath()
+            linePath.move(to: p0)
+            linePath.line(to: p1)
+            linePath.lineCapStyle = .round
+            outerColor.withAlphaComponent(0.62).setStroke()
+            linePath.lineWidth = max(1.3, characterSize * 0.025)
+            linePath.stroke()
+        }
+
+        // Silver-white inner streak core
+        let coreHalfW = max(2.2, characterSize * 0.045)
+        let corePath = taperedRibbonPath(from: start, to: end, startHalfWidth: coreHalfW, endHalfWidth: 0.35)
+        coreColor.setFill()
+        corePath.fill()
+
+        // Crisp flash-step glint at the arrival tip
+        let starRadius = max(5.5, characterSize * 0.095)
+        let glint = makeStarPath(
+            center: end,
+            points: 4,
+            outerRadius: starRadius,
+            innerRadius: starRadius * 0.24,
+            rotation: atan2(uy, ux)
+        )
+        coreColor.setFill()
+        glint.fill()
+        outerColor.withAlphaComponent(0.90).setStroke()
+        glint.lineWidth = 1.0
+        glint.stroke()
+    }
+
+    private func drawFloatGlideRibbons(from start: CGPoint, to end: CGPoint) {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length > 2 else { return }
+
+        let ux = dx / length
+        let uy = dy / length
+        let nx = -uy
+        let ny = ux
+
+        let waveAmp = min(14.0, max(4.0, length * 0.065))
+        let phaseBase = CGFloat(animationTime) * 5.2
+
+        let ribbonSpecs: [(offset: CGFloat, phase: CGFloat, width: CGFloat, color: NSColor, tMin: CGFloat, tMax: CGFloat)] = [
+            (
+                offset: 0,
+                phase: phaseBase,
+                width: max(2.4, characterSize * 0.052),
+                color: NSColor(calibratedRed: 0.44, green: 0.90, blue: 1.0, alpha: 0.56),
+                tMin: 0.0,
+                tMax: 1.0
+            ),
+            (
+                offset: max(3.5, characterSize * 0.065),
+                phase: phaseBase + .pi * 0.65,
+                width: max(1.4, characterSize * 0.028),
+                color: NSColor(calibratedRed: 0.92, green: 0.99, blue: 1.0, alpha: 0.80),
+                tMin: 0.04,
+                tMax: 0.96
+            ),
+            (
+                offset: -max(4.5, characterSize * 0.080),
+                phase: phaseBase + .pi * 1.30,
+                width: max(1.6, characterSize * 0.032),
+                color: NSColor(calibratedRed: 0.58, green: 0.94, blue: 1.0, alpha: 0.42),
+                tMin: 0.08,
+                tMax: 0.92
+            )
+        ]
+
+        for spec in ribbonSpecs {
+            let p0 = CGPoint(
+                x: start.x + dx * spec.tMin + nx * spec.offset,
+                y: start.y + dy * spec.tMin + ny * spec.offset
+            )
+            let p3 = CGPoint(
+                x: start.x + dx * spec.tMax + nx * spec.offset,
+                y: start.y + dy * spec.tMax + ny * spec.offset
+            )
+            let w1 = sin(spec.phase) * waveAmp
+            let w2 = -sin(spec.phase + 1.1) * waveAmp * 0.85
+            let c1 = CGPoint(
+                x: p0.x + (p3.x - p0.x) * 0.33 + nx * w1,
+                y: p0.y + (p3.y - p0.y) * 0.33 + ny * w1
+            )
+            let c2 = CGPoint(
+                x: p0.x + (p3.x - p0.x) * 0.67 + nx * w2,
+                y: p0.y + (p3.y - p0.y) * 0.67 + ny * w2
+            )
+
+            let path = NSBezierPath()
+            path.move(to: p0)
+            path.curve(to: p3, controlPoint1: c1, controlPoint2: c2)
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            spec.color.setStroke()
+            path.lineWidth = spec.width
+            path.stroke()
+        }
     }
 
     private func drawRubberArm(from start: CGPoint, to end: CGPoint) {
@@ -1404,7 +1603,9 @@ public final class EffectsOverlayWindow: NSPanel {
         visualTopRatio: CGFloat = 0.86,
         visualBottomRatio: CGFloat = 0.0,
         impactBurstNonce: UInt64 = 0,
-        impactBurstPoint: CGPoint? = nil
+        impactBurstPoint: CGPoint? = nil,
+        shadowSurfaceY: CGFloat? = nil,
+        traversalStyle: TraversalStyle = .rubberSlingshot
     ) {
         // Keep click-through strictly enforced at all times.
         if !ignoresMouseEvents {
@@ -1439,6 +1640,7 @@ public final class EffectsOverlayWindow: NSPanel {
         let localImpactPoint = impactBurstPoint.map {
             CGPoint(x: $0.x - origin.x, y: $0.y - origin.y)
         }
+        let localShadowY = shadowSurfaceY.map { $0 - origin.y }
 
         let normalizedBubble = bubbleText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let autoParcel = (particle == .sparkles) && normalizedBubble.contains("phone")
@@ -1462,7 +1664,9 @@ public final class EffectsOverlayWindow: NSPanel {
             isDragHoveringContent: !isHidden && isDragHoveringContent,
             isClipboardCaughtSignal: isClipboardCaughtSignal,
             impactBurstNonce: impactBurstNonce,
-            localImpactPoint: localImpactPoint
+            localImpactPoint: localImpactPoint,
+            localShadowY: localShadowY,
+            traversalStyle: traversalStyle
         )
 
         updateBubble(

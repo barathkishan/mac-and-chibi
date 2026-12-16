@@ -49,6 +49,8 @@ public struct WindowInfo: Sendable, Equatable {
     public var isTopEdgeVisible: Bool
     public var visibleTopSpanMinX: CGFloat?
     public var visibleTopSpanMaxX: CGFloat?
+    public var isLeftEdgeVisible: Bool
+    public var isRightEdgeVisible: Bool
 
     public init(
         windowID: UInt32,
@@ -58,16 +60,21 @@ public struct WindowInfo: Sendable, Equatable {
         isFrontmost: Bool = false,
         isTopEdgeVisible: Bool? = nil,
         visibleTopSpanMinX: CGFloat? = nil,
-        visibleTopSpanMaxX: CGFloat? = nil
+        visibleTopSpanMaxX: CGFloat? = nil,
+        isLeftEdgeVisible: Bool? = nil,
+        isRightEdgeVisible: Bool? = nil
     ) {
         self.windowID = windowID
         self.ownerName = ownerName
         self.bundleID = bundleID
         self.appKitFrame = appKitFrame
         self.isFrontmost = isFrontmost
-        self.isTopEdgeVisible = isTopEdgeVisible ?? isFrontmost
+        let resolvedTopVisible = isTopEdgeVisible ?? isFrontmost
+        self.isTopEdgeVisible = resolvedTopVisible
         self.visibleTopSpanMinX = visibleTopSpanMinX
         self.visibleTopSpanMaxX = visibleTopSpanMaxX
+        self.isLeftEdgeVisible = isLeftEdgeVisible ?? resolvedTopVisible
+        self.isRightEdgeVisible = isRightEdgeVisible ?? resolvedTopVisible
     }
 }
 
@@ -117,6 +124,7 @@ public enum MacEvent: Sendable, Equatable {
     case contentDroppedToClipboard
     case userDoubleClicked
     case userHoverLingered
+    case userCursorApproachedFast
     case userDragStarted
     case userDragEnded(position: CGPoint)
     case throwSettled(position: CGPoint)
@@ -126,6 +134,7 @@ public enum MacEvent: Sendable, Equatable {
 public struct WorldState: Sendable, Equatable {
     public var timestamp: Date
     public var screen: ScreenGeometry
+    public var allScreens: [ScreenGeometry]
     public var power: PowerState
     public var cpuUsagePercent: Double
     public var sustainedHighCPUSeconds: TimeInterval
@@ -155,6 +164,7 @@ public struct WorldState: Sendable, Equatable {
     public init(
         timestamp: Date = Date(),
         screen: ScreenGeometry = ScreenGeometry(),
+        allScreens: [ScreenGeometry]? = nil,
         power: PowerState = PowerState(),
         cpuUsagePercent: Double = 10,
         sustainedHighCPUSeconds: TimeInterval = 0,
@@ -179,6 +189,7 @@ public struct WorldState: Sendable, Equatable {
     ) {
         self.timestamp = timestamp
         self.screen = screen
+        self.allScreens = (allScreens?.isEmpty == false) ? allScreens! : [screen]
         self.power = power
         self.cpuUsagePercent = cpuUsagePercent
         self.sustainedHighCPUSeconds = sustainedHighCPUSeconds

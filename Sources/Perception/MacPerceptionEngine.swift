@@ -163,6 +163,7 @@ public final class MacPerceptionEngine {
         let snapshot = WorldState(
             timestamp: now,
             screen: windowSnapshot.screen,
+            allScreens: windowSnapshot.allScreens,
             power: power,
             cpuUsagePercent: performance.cpuUsagePercent,
             sustainedHighCPUSeconds: performance.sustainedHighCPUSeconds,

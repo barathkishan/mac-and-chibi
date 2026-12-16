@@ -14,6 +14,7 @@ public final class PetOverlayController {
     public var onThrowSettled: ((CGPoint) -> Void)?
     public var onCursorAttentionChanged: ((Bool) -> Void)?
     public private(set) var isHiddenByUser: Bool = false
+    public private(set) var currentTargetFPS: Int = 60
 
     // MARK: - Windows & Views
 
@@ -27,6 +28,9 @@ public final class PetOverlayController {
     private var lastTickTimestamp: CFTimeInterval = 0
     private var animationElapsed: TimeInterval = 0
     private var isStarted: Bool = false
+    private var calmStateElapsed: TimeInterval = 0
+    private var recentWakeImpulseRemaining: TimeInterval = 0
+    private var tickFrameCounter: UInt64 = 0
 
     private var latestIntent: CompanionIntent = .idleSit
     private var latestPresentation: IntentPresentation = IntentPresentation(primarySprite: .idle_sit)
@@ -37,12 +41,14 @@ public final class PetOverlayController {
     // Cached sprites per CharacterPack.id
     private var spriteCache: [String: [CharacterSpriteID: NSImage]] = [:]
 
-    // 60 FPS global cursor linger tracker
+    // 60 FPS global cursor linger & fast-approach tracker
     private var cursorLingerElapsed: TimeInterval = 0
     private var cursorLingerAnchor: CGPoint?
     private var hasFiredCursorLingerForVisit: Bool = false
     private var cursorAwayElapsed: TimeInterval = 0
     private var lastReportedCursorAttention: Bool = false
+    private var prevMouseSamplePoint: CGPoint?
+    private var prevMouseSampleTime: CFTimeInterval = 0
 
     // MARK: - Init
 
@@ -79,13 +85,17 @@ public final class PetOverlayController {
         guard !isStarted else { return }
         isStarted = true
         lastTickTimestamp = CACurrentMediaTime()
+        currentTargetFPS = 60
+        calmStateElapsed = 0
+        recentWakeImpulseRemaining = 0.65
+        tickFrameCounter = 0
 
         if !isHiddenByUser {
             showWindows()
         }
 
         let newTimer = Timer(
-            timeInterval: 1.0 / 60.0,
+            timeInterval: 1.0 / Double(currentTargetFPS),
             target: self,
             selector: #selector(handleFrameTick),
             userInfo: nil,
@@ -100,6 +110,10 @@ public final class PetOverlayController {
         isStarted = false
         timer?.invalidate()
         timer = nil
+        currentTargetFPS = 60
+        calmStateElapsed = 0
+        recentWakeImpulseRemaining = 0
+        tickFrameCounter = 0
         resetGlobalCursorLinger()
         petCanvasView.cancelHoverTracking()
         petWindow.orderOut(nil)
@@ -113,6 +127,11 @@ public final class PetOverlayController {
         world: WorldState,
         pack: CharacterPack
     ) {
+        let intentOrVisualChanged = latestIntent != intent
+            || latestPresentation != presentation
+            || latestBubbleText != bubbleText
+            || latestPack?.id != pack.id
+            || latestWorld.screen != world.screen
         if latestIntent != intent || latestPresentation != presentation {
             animationElapsed = 0
         }
@@ -121,12 +140,16 @@ public final class PetOverlayController {
         latestBubbleText = bubbleText
         latestWorld = world
         latestPack = pack
+        if intentOrVisualChanged && !isHiddenByUser && !physics.isHiddenOffscreen && intent != .stealthHide {
+            wakeToFullFPS()
+        }
     }
 
     public func setCharacterSize(_ size: CGFloat) {
         let clamped = PhysicsEngine.clampSize(size)
         physics.characterSize = clamped
         petCanvasView.characterSize = clamped
+        wakeToFullFPS()
         if isStarted && !isHiddenByUser {
             renderCurrentFrame(dt: 0)
         }
@@ -148,7 +171,7 @@ public final class PetOverlayController {
             )
             effectsWindow.update(
                 dt: 0,
-                screen: latestWorld.screen,
+                screen: physics.activeScreenGeometry,
                 characterBottomCenter: physics.position,
                 characterSize: physics.characterSize,
                 rubberArmStart: nil,
@@ -157,43 +180,123 @@ public final class PetOverlayController {
                 bubbleText: nil,
                 isHidden: true,
                 impactBurstNonce: physics.impactBurstNonce,
-                impactBurstPoint: nil
+                impactBurstPoint: nil,
+                shadowSurfaceY: nil,
+                traversalStyle: latestPack?.traversalStyle ?? .rubberSlingshot
             )
             petWindow.orderOut(nil)
             effectsWindow.orderOut(nil)
+            rescheduleTimerIfNeeded(targetFPS: computeDesiredFPS())
         } else if isStarted {
             showWindows()
             lastTickTimestamp = CACurrentMediaTime()
+            wakeToFullFPS()
             renderCurrentFrame(dt: 0)
         }
     }
 
     // MARK: - Private Loop & Rendering
 
+    private var isHighActivityState: Bool {
+        recentWakeImpulseRemaining > 0
+            || physics.isDragging
+            || physics.isThrown
+            || physics.isFalling
+            || physics.isMoving
+            || physics.isSlingshotting
+            || physics.isWallClimbing
+            || physics.isMenuBarPlayHanging
+            || physics.isWindowDragRiding
+            || physics.isRooftopPatrolling
+            || physics.isDodgingCursor
+            || physics.isWindowEdgePeeking
+            || physics.rubberArmStart != nil
+            || physics.impactBurstRemaining > 0
+            || cursorLingerElapsed > 0
+            || petCanvasView.isDragHoveringContent
+            || abs(physics.rotationRadians) > 0.015
+    }
+
+    private func computeDesiredFPS() -> Int {
+        if isHiddenByUser || physics.isHiddenOffscreen || latestIntent == .stealthHide {
+            return 4
+        }
+        if isHighActivityState {
+            return 60
+        }
+        return calmStateElapsed >= 0.50 ? 15 : 60
+    }
+
+    private func rescheduleTimerIfNeeded(targetFPS: Int) {
+        guard isStarted, targetFPS != currentTargetFPS else { return }
+        currentTargetFPS = targetFPS
+        timer?.invalidate()
+        let newTimer = Timer(
+            timeInterval: 1.0 / Double(targetFPS),
+            target: self,
+            selector: #selector(handleFrameTick),
+            userInfo: nil,
+            repeats: true
+        )
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
+    }
+
+    private func wakeToFullFPS() {
+        recentWakeImpulseRemaining = 0.65
+        calmStateElapsed = 0
+        rescheduleTimerIfNeeded(targetFPS: 60)
+    }
+
     @objc private func handleFrameTick() {
         let now = CACurrentMediaTime()
-        let dt = min(max(now - lastTickTimestamp, 0), 0.05)
+        let wallDT = min(max(now - lastTickTimestamp, 0), 0.25)
+        let dt = min(wallDT, 0.08)
         lastTickTimestamp = now
 
-        guard !isHiddenByUser else { return }
+        if recentWakeImpulseRemaining > 0 {
+            recentWakeImpulseRemaining = max(0, recentWakeImpulseRemaining - wallDT)
+        }
 
+        guard !isHiddenByUser else {
+            rescheduleTimerIfNeeded(targetFPS: computeDesiredFPS())
+            return
+        }
+
+        tickFrameCounter &+= 1
         petCanvasView.pollAutoReleaseThrowIfNeeded(now: now)
 
         let mouseLocation = NSEvent.mouseLocation
-        updateGlobalCursorLinger(dt: dt, mouseLocation: mouseLocation)
+        updateGlobalCursorLinger(dt: dt, mouseLocation: mouseLocation, now: now)
 
         animationElapsed += dt
         let traversalStyle = latestPack?.traversalStyle ?? .rubberSlingshot
+        let livePerchFrame: CGRect?
+        if let perchID = physics.activePerchWindowID,
+           (tickFrameCounter % 2 == 0) || physics.isWindowDragRiding {
+            livePerchFrame = WindowSensor.liveWindowFrame(for: perchID)
+        } else {
+            livePerchFrame = nil
+        }
+
         physics.step(
             dt: dt,
             intent: latestIntent,
             presentation: latestPresentation,
             world: latestWorld,
             traversalStyle: traversalStyle,
-            liveMouseLocation: mouseLocation
+            liveMouseLocation: mouseLocation,
+            livePerchedWindowFrame: livePerchFrame
         )
 
         renderCurrentFrame(dt: dt)
+
+        if isHighActivityState {
+            calmStateElapsed = 0
+        } else if !physics.isHiddenOffscreen && latestIntent != .stealthHide {
+            calmStateElapsed += wallDT
+        }
+        rescheduleTimerIfNeeded(targetFPS: computeDesiredFPS())
     }
 
     private func renderCurrentFrame(dt: TimeInterval) {
@@ -252,7 +355,7 @@ public final class PetOverlayController {
 
         effectsWindow.update(
             dt: dt,
-            screen: latestWorld.screen,
+            screen: physics.activeScreenGeometry,
             characterBottomCenter: physics.position,
             characterSize: physics.characterSize,
             rubberArmStart: physics.rubberArmStart,
@@ -266,7 +369,9 @@ public final class PetOverlayController {
             visualTopRatio: visualBounds.topRatio,
             visualBottomRatio: visualBounds.bottomRatio,
             impactBurstNonce: physics.impactBurstNonce,
-            impactBurstPoint: physics.impactBurstPoint
+            impactBurstPoint: physics.impactBurstPoint,
+            shadowSurfaceY: physics.shadowSurfaceY,
+            traversalStyle: latestPack?.traversalStyle ?? .rubberSlingshot
         )
     }
 
@@ -337,6 +442,9 @@ public final class PetOverlayController {
         if physics.isThrown {
             return .air_tumble
         }
+        if physics.isDodgingCursor && physics.isFalling {
+            return .somersault_joy
+        }
         if physics.isStraightFall && physics.isFalling {
             return .fall_straight
         }
@@ -380,15 +488,32 @@ public final class PetOverlayController {
         if physics.isSlingshotting {
             return .gomu_grab
         }
+        if physics.isWindowEdgePeeking {
+            let frames = latestPresentation.frames
+            if frames.count > 1 && latestPresentation.frameInterval > 0 {
+                let interval = max(0.06, latestPresentation.frameInterval)
+                let rawIndex = Int(animationElapsed / interval)
+                let index = latestPresentation.loopAnimation
+                    ? (rawIndex % frames.count)
+                    : min(rawIndex, frames.count - 1)
+                return frames[index]
+            }
+            return frames.first ?? latestPresentation.primarySprite
+        }
         if physics.isFalling && latestIntent != .remoteClipboardCaught {
             return .drag_dangle
         }
         if physics.isCursorAttentionBraking && !physics.isMoving && !physics.isFalling {
             return .idle_stand
         }
+        if physics.isRooftopPatrolling {
+            let strollFrames: [CharacterSpriteID] = [.stroll_0, .stroll_1, .stroll_2, .stroll_3]
+            let index = max(0, Int(physics.strideDistance / 20)) % strollFrames.count
+            return strollFrames[index]
+        }
         if physics.isFollowingCursor && physics.isMoving {
             let strollFrames: [CharacterSpriteID] = [.stroll_0, .stroll_1, .stroll_2, .stroll_3]
-            let index = Int(physics.strideDistance / 20) % strollFrames.count
+            let index = max(0, Int(physics.strideDistance / 20)) % strollFrames.count
             return strollFrames[index]
         }
 
@@ -502,12 +627,14 @@ public final class PetOverlayController {
         cursorLingerAnchor = nil
         hasFiredCursorLingerForVisit = false
         cursorAwayElapsed = 0
+        prevMouseSamplePoint = nil
+        prevMouseSampleTime = 0
         physics.isCursorAttentionBraking = false
         physics.cursorAttentionTargetX = nil
         setCursorAttentionReported(false)
     }
 
-    private func updateGlobalCursorLinger(dt: TimeInterval, mouseLocation: CGPoint) {
+    private func updateGlobalCursorLinger(dt: TimeInterval, mouseLocation: CGPoint, now: CFTimeInterval) {
         let isTeasingCursor: Bool
         if case .teaseCursor = latestIntent {
             isTeasingCursor = true
@@ -528,6 +655,17 @@ public final class PetOverlayController {
             return
         }
 
+        var cursorSpeed: CGFloat = 0
+        if let prevPt = prevMouseSamplePoint, prevMouseSampleTime > 0 {
+            let sampleDT = now - prevMouseSampleTime
+            if sampleDT >= 0.008 && sampleDT <= 0.15 {
+                let moveDist = hypot(mouseLocation.x - prevPt.x, mouseLocation.y - prevPt.y)
+                cursorSpeed = moveDist / CGFloat(sampleDT)
+            }
+        }
+        prevMouseSamplePoint = mouseLocation
+        prevMouseSampleTime = now
+
         if physics.isThrown {
             physics.isCursorAttentionBraking = false
             physics.cursorAttentionTargetX = nil
@@ -540,6 +678,35 @@ public final class PetOverlayController {
             y: physics.position.y + physics.characterSize * 0.5
         )
         let dist = hypot(mouseLocation.x - luffyCenter.x, mouseLocation.y - luffyCenter.y)
+        let dodgeRadius = max(85, physics.characterSize * 1.25)
+
+        let isDodgingIntent: Bool
+        if case .dodgeCursor = latestIntent {
+            isDodgingIntent = true
+        } else {
+            isDodgingIntent = false
+        }
+        let isAirborne = physics.isThrown
+            || physics.isFalling
+            || physics.isJumpingArc
+            || physics.isRubberHopAirborne
+            || physics.isSlingshotting
+            || physics.isWallClimbing
+            || physics.isMenuBarPlayHanging
+
+        if dist <= dodgeRadius,
+           cursorSpeed >= 480,
+           !physics.isDodgingCursor,
+           !isDodgingIntent,
+           !isAirborne {
+            physics.isCursorAttentionBraking = false
+            physics.cursorAttentionTargetX = nil
+            setCursorAttentionReported(false)
+            wakeToFullFPS()
+            onUserEvent?(.userCursorApproachedFast)
+            return
+        }
+
         let engageRadius = max(115, physics.characterSize * 1.65)
         let sustainRadius = max(180, physics.characterSize * 2.50)
 
@@ -605,7 +772,9 @@ public final class PetOverlayController {
 
     private func wireCanvasCallbacks() {
         petCanvasView.onDoubleClicked = { [weak self] in
-            self?.onUserEvent?(.userDoubleClicked)
+            guard let self else { return }
+            self.wakeToFullFPS()
+            self.onUserEvent?(.userDoubleClicked)
         }
         petCanvasView.onHoverLingered = { [weak self] in
             guard let self, !self.hasFiredCursorLingerForVisit else { return }
@@ -617,6 +786,7 @@ public final class PetOverlayController {
         }
         petCanvasView.onDragStarted = { [weak self] in
             guard let self else { return }
+            self.wakeToFullFPS()
             self.physics.beginDrag(at: self.physics.position)
             self.onUserEvent?(.userDragStarted)
             self.renderCurrentFrame(dt: 0)
@@ -656,6 +826,7 @@ public final class PetOverlayController {
         }
         petCanvasView.onDragHoverChanged = { [weak self] _ in
             guard let self else { return }
+            self.wakeToFullFPS()
             self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onBeforePasteboardWrite = { [weak self] in

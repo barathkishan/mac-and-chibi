@@ -16,7 +16,7 @@ public struct CharacterSummary: Sendable, Equatable {
 
 /// Minimal Menu Bar control center (Straw Hat status item) exposing only:
 /// Size slider (48pt–128pt), Character submenu, Edit Bubble Wordings...,
-/// Pause / Hide toggle, Launch at Login, and Quit.
+/// Reset Bubble Wordings, Pause / Hide toggle, Launch at Login, and Quit.
 @MainActor
 public final class StatusBarController: NSObject, NSMenuDelegate {
     // MARK: - Public Callbacks
@@ -24,6 +24,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     public var onSizeChanged: ((CGFloat) -> Void)?
     public var onCharacterSelected: ((String) -> Void)?
     public var onEditBubblesRequested: (() -> Void)?
+    public var onResetBubblesRequested: (() -> Void)?
     public var onToggleHidden: ((Bool) -> Void)?
     public var onLaunchAtLoginChanged: ((Bool) -> Void)?
     public var onQuitRequested: (() -> Void)?
@@ -190,6 +191,14 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         editBubblesItem.target = self
         menu.addItem(editBubblesItem)
 
+        let resetBubblesItem = NSMenuItem(
+            title: "Reset Bubble Wordings",
+            action: #selector(handleResetBubblesClicked),
+            keyEquivalent: ""
+        )
+        resetBubblesItem.target = self
+        menu.addItem(resetBubblesItem)
+
         menu.addItem(.separator())
 
         // 4. Pause / Hide toggle
@@ -303,6 +312,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleEditBubblesClicked() {
         onEditBubblesRequested?()
+    }
+
+    @objc private func handleResetBubblesClicked() {
+        onResetBubblesRequested?()
     }
 
     @objc private func handleToggleHideClicked() {
