@@ -219,6 +219,17 @@ public final class PetCanvasView: NSView {
 
     private static let idleBreathingAnimationKey = "MacAndChibi.idleBreathing"
     private static let fallbackBadgeImage: CGImage? = makeFallbackBadgeImage()
+    private static let disabledLayerActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "frame": NSNull(),
+        "transform": NSNull(),
+        "anchorPoint": NSNull(),
+        "contents": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+        "path": NSNull()
+    ]
 
     // MARK: - Visual State
 
@@ -354,54 +365,71 @@ public final class PetCanvasView: NSView {
     }
 
     private func configureView() {
+        // Explicit AppKit layer-hosting order: assign `layer` BEFORE `wantsLayer = true`
+        // so `self.layer` is guaranteed non-nil immediately during `init(frame:)`.
+        let rootLayer = CALayer()
+        rootLayer.backgroundColor = NSColor.clear.cgColor
+        rootLayer.masksToBounds = false
+        rootLayer.actions = Self.disabledLayerActions
+        self.layer = rootLayer
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        layer?.backgroundColor = NSColor.clear.cgColor
-        layer?.masksToBounds = false
-
-        let noActions: [String: CAAction] = [
-            "position": NSNull(),
-            "bounds": NSNull(),
-            "frame": NSNull(),
-            "transform": NSNull(),
-            "anchorPoint": NSNull(),
-            "contents": NSNull(),
-            "hidden": NSNull(),
-            "opacity": NSNull(),
-            "path": NSNull()
-        ]
 
         dropOuterRingLayer.fillColor = nil
         dropOuterRingLayer.strokeColor = NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.28, alpha: 0.28).cgColor
         dropOuterRingLayer.lineWidth = 4.5
         dropOuterRingLayer.isHidden = true
         dropOuterRingLayer.zPosition = 5
-        dropOuterRingLayer.actions = noActions
+        dropOuterRingLayer.actions = Self.disabledLayerActions
 
         dropInnerRingLayer.fillColor = nil
         dropInnerRingLayer.strokeColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.36, alpha: 0.88).cgColor
         dropInnerRingLayer.lineWidth = 1.8
         dropInnerRingLayer.isHidden = true
         dropInnerRingLayer.zPosition = 6
-        dropInnerRingLayer.actions = noActions
+        dropInnerRingLayer.actions = Self.disabledLayerActions
 
-        spriteLayer.magnificationFilter = .nearest
-        spriteLayer.minificationFilter = .nearest
+        spriteLayer.magnificationFilter = .linear
+        spriteLayer.minificationFilter = .trilinear
         spriteLayer.contentsGravity = .resize
         spriteLayer.backgroundColor = NSColor.clear.cgColor
         spriteLayer.zPosition = 10
         spriteLayer.contents = Self.fallbackBadgeImage
-        spriteLayer.actions = noActions
+        spriteLayer.actions = Self.disabledLayerActions
 
-        if let rootLayer = layer {
-            rootLayer.addSublayer(dropOuterRingLayer)
-            rootLayer.addSublayer(dropInnerRingLayer)
-            rootLayer.addSublayer(spriteLayer)
-        }
+        ensureSublayersAttached()
 
         registerForDraggedTypes([.fileURL, .tiff, .png, .string, .URL])
         syncSpriteLayer()
         syncDropHighlightLayers()
+    }
+
+    private func ensureSublayersAttached() {
+        if self.layer == nil {
+            let rootLayer = CALayer()
+            rootLayer.backgroundColor = NSColor.clear.cgColor
+            rootLayer.masksToBounds = false
+            rootLayer.actions = Self.disabledLayerActions
+            self.layer = rootLayer
+            wantsLayer = true
+        }
+        guard let rootLayer = self.layer else { return }
+
+        let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rootLayer.contentsScale = backingScale
+        rootLayer.masksToBounds = false
+        if dropOuterRingLayer.superlayer !== rootLayer {
+            rootLayer.addSublayer(dropOuterRingLayer)
+        }
+        if dropInnerRingLayer.superlayer !== rootLayer {
+            rootLayer.addSublayer(dropInnerRingLayer)
+        }
+        if spriteLayer.superlayer !== rootLayer {
+            rootLayer.addSublayer(spriteLayer)
+        }
+        CATransaction.commit()
     }
 
     public override var isOpaque: Bool { false }
@@ -410,8 +438,16 @@ public final class PetCanvasView: NSView {
         true
     }
 
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        ensureSublayersAttached()
+        syncSpriteLayer()
+        syncDropHighlightLayers()
+    }
+
     public override func layout() {
         super.layout()
+        ensureSublayersAttached()
         syncSpriteLayer()
         syncDropHighlightLayers()
     }
@@ -422,6 +458,7 @@ public final class PetCanvasView: NSView {
 
     /// Directly assigns a cached `CGImage` without re-bridging through `NSImage`.
     public func setSpriteContents(cgImage: CGImage?, logicalSize: CGSize? = nil) {
+        ensureSublayersAttached()
         let resolvedSize: CGSize
         if let logicalSize, logicalSize.width > 0, logicalSize.height > 0 {
             resolvedSize = logicalSize

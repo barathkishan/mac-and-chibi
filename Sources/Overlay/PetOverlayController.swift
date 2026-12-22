@@ -3,9 +3,10 @@ import QuartzCore
 import MacAndChibiCore
 
 /// Coordinates PhysicsEngine, GPU PetWindow/PetCanvasView, and on-demand EffectsOverlayWindow.
-/// Uses display-synced CADisplayLink when animating and drops into an ultra-low-CPU
-/// Idle Sleep state (paused display link + hardware GPU breathing + 4Hz/1Hz coalesced watchdog)
-/// while calm or hidden. Completely decoupled from Brain, CharacterKit, and character traits.
+/// Uses an adaptive RunLoop timer (60 Hz when moving/interacting, 20 Hz for calm ambient
+/// particles/bubbles) and drops into an ultra-low-CPU Idle Sleep state (hardware GPU breathing
+/// + 4Hz/1Hz coalesced watchdog) while calm or hidden. Completely decoupled from Brain,
+/// CharacterKit, and character traits.
 @MainActor
 public final class PetOverlayController: NSObject {
     // MARK: - Public Properties & Callbacks
@@ -21,6 +22,18 @@ public final class PetOverlayController: NSObject {
     public private(set) var isInIdleSleep: Bool = false
     public private(set) var currentTargetFPS: Int = 60
 
+    public var debugHasAttachedSpriteLayer: Bool {
+        petCanvasView.layer != nil && petCanvasView.spriteLayer.superlayer === petCanvasView.layer
+    }
+
+    public var debugHasActiveOverlayEffects: Bool {
+        effectsWindow.hasActiveVisuals
+    }
+
+    public var debugIsPetWindowVisible: Bool {
+        petWindow.isVisible && petWindow.alphaValue > 0.01
+    }
+
     // MARK: - Windows & Views
 
     private let petCanvasView: PetCanvasView
@@ -29,8 +42,7 @@ public final class PetOverlayController: NSObject {
 
     // MARK: - Scheduling & Runtime State
 
-    private var displayLink: CADisplayLink?
-    private var fallbackActiveTimer: Timer?
+    private var activeFrameTimer: Timer?
     private var idleWatchdogTimer: Timer?
     private var idleWatchdogInterval: TimeInterval = 0
     private var lastTickTimestamp: CFTimeInterval = 0
@@ -165,10 +177,31 @@ public final class PetOverlayController: NSObject {
 
         if intentOrVisualChanged && isStarted && !isHiddenByUser {
             if intent == .stealthHide {
-                renderCurrentFrame(dt: 0)
+                stepPhysicsImmediate()
+                effectsWindow.forceOrderOut()
+                petWindow.setNotchOverlayMode(false)
+                petWindow.updateLayout(
+                    bottomCenter: physics.position,
+                    characterSize: physics.characterSize,
+                    opacity: 0,
+                    isHidden: true
+                )
+                petWindow.updateShadow(
+                    relativeSurfaceY: 0,
+                    characterSize: physics.characterSize,
+                    visible: false
+                )
+                petWindow.orderOut(nil)
                 enterIdleSleep(hidden: true)
             } else {
                 wakeToActiveMode()
+                if physics.isHiddenOffscreen || physics.opacity <= 0.01 {
+                    stepPhysicsImmediate()
+                }
+                if !petWindow.isVisible {
+                    petWindow.orderFrontRegardless()
+                }
+                renderCurrentFrame(dt: 0)
             }
         }
     }
@@ -244,53 +277,69 @@ public final class PetOverlayController: NSObject {
         return latestBubbleText
     }
 
-    private var isHighActivityState: Bool {
+    private var requiresHighRateAnimation: Bool {
         recentWakeImpulseRemaining > 0
             || !physics.isCalmForIdleSleep
             || cursorLingerElapsed > 0
             || petCanvasView.isDragHoveringContent
-            || effectsWindow.hasActiveVisuals
+            || physics.activeEffectState != nil
+            || latestPresentation.effectCue != .none
+    }
+
+    private var hasCalmAmbientVisuals: Bool {
+        effectsWindow.hasActiveVisuals
             || activeBubbleText != nil
             || latestPresentation.particle != .none
-            || latestPresentation.effectCue != .none
+    }
+
+    private var isHighActivityState: Bool {
+        requiresHighRateAnimation || hasCalmAmbientVisuals
     }
 
     private func wakeToActiveMode() {
         recentWakeImpulseRemaining = 0.65
         calmStateElapsed = 0
         guard isStarted else { return }
-        if isInIdleSleep || (displayLink == nil && fallbackActiveTimer == nil) {
-            enterActiveMode()
+        if isInIdleSleep || activeFrameTimer == nil || currentTargetFPS != 60 {
+            enterActiveMode(fps: 60)
         }
     }
 
-    private func enterActiveMode() {
+    private func enterActiveMode(fps: Int = 60) {
         isInIdleSleep = false
-        currentTargetFPS = 60
         idleWatchdogTimer?.invalidate()
         idleWatchdogTimer = nil
         idleWatchdogInterval = 0
         petCanvasView.setIdleBreathingEnabled(false)
         lastTickTimestamp = CACurrentMediaTime()
+        configureActiveTimer(fps: fps)
+    }
 
-        if let link = displayLink {
-            link.isPaused = false
+    private func configureActiveTimer(fps: Int) {
+        let clampedFPS = max(10, min(60, fps))
+        if activeFrameTimer != nil && currentTargetFPS == clampedFPS {
             return
         }
-
-        if fallbackActiveTimer == nil {
-            let link = petWindow.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        }
+        activeFrameTimer?.invalidate()
+        currentTargetFPS = clampedFPS
+        let interval: TimeInterval = 1.0 / Double(clampedFPS)
+        let tolerance: TimeInterval = clampedFPS >= 60 ? 0.002 : 0.015
+        let timer = Timer(
+            timeInterval: interval,
+            target: self,
+            selector: #selector(handleActiveFrameTimer(_:)),
+            userInfo: nil,
+            repeats: true
+        )
+        timer.tolerance = tolerance
+        RunLoop.main.add(timer, forMode: .common)
+        activeFrameTimer = timer
     }
 
     private func enterIdleSleep(hidden: Bool) {
         isInIdleSleep = true
-        displayLink?.isPaused = true
-        fallbackActiveTimer?.invalidate()
-        fallbackActiveTimer = nil
+        activeFrameTimer?.invalidate()
+        activeFrameTimer = nil
 
         let shouldBreathe = !hidden
             && !isHiddenByUser
@@ -324,10 +373,8 @@ public final class PetOverlayController: NSObject {
     }
 
     private func tearDownScheduling() {
-        displayLink?.invalidate()
-        displayLink = nil
-        fallbackActiveTimer?.invalidate()
-        fallbackActiveTimer = nil
+        activeFrameTimer?.invalidate()
+        activeFrameTimer = nil
         idleWatchdogTimer?.invalidate()
         idleWatchdogTimer = nil
         idleWatchdogInterval = 0
@@ -335,7 +382,7 @@ public final class PetOverlayController: NSObject {
 
     // MARK: - Frame Ticks
 
-    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+    @objc private func handleActiveFrameTimer(_ timer: Timer) {
         stepFrame(now: CACurrentMediaTime())
     }
 
@@ -345,6 +392,12 @@ public final class PetOverlayController: NSObject {
         lastTickTimestamp = now
 
         if isHiddenByUser || physics.isHiddenOffscreen || latestIntent == .stealthHide {
+            if effectsWindow.hasActiveVisuals {
+                effectsWindow.forceOrderOut()
+            }
+            if petWindow.isVisible {
+                petWindow.orderOut(nil)
+            }
             return
         }
 
@@ -451,8 +504,16 @@ public final class PetOverlayController: NSObject {
         if physics.isHiddenOffscreen || latestIntent == .stealthHide {
             calmStateElapsed = 0
             enterIdleSleep(hidden: true)
-        } else if isHighActivityState {
+        } else if requiresHighRateAnimation {
             calmStateElapsed = 0
+            if currentTargetFPS != 60 {
+                configureActiveTimer(fps: 60)
+            }
+        } else if hasCalmAmbientVisuals {
+            calmStateElapsed = 0
+            if currentTargetFPS != 20 {
+                configureActiveTimer(fps: 20)
+            }
         } else {
             calmStateElapsed += wallDT
             if calmStateElapsed >= 0.50 {
@@ -464,7 +525,10 @@ public final class PetOverlayController: NSObject {
     // MARK: - Rendering
 
     private func renderCurrentFrame(dt: TimeInterval) {
-        let hidden = isHiddenByUser || physics.isHiddenOffscreen || physics.opacity <= 0.01
+        let hidden = isHiddenByUser
+            || latestIntent == .stealthHide
+            || physics.isHiddenOffscreen
+            || physics.opacity <= 0.01
         let pack = latestPack
 
         let pose: PoseID
@@ -516,8 +580,19 @@ public final class PetOverlayController: NSObject {
             bottomCenter: physics.position,
             characterSize: physics.characterSize,
             opacity: physics.opacity,
-            isHidden: isHiddenByUser || physics.isHiddenOffscreen
+            isHidden: hidden
         )
+
+        if hidden {
+            if petWindow.isVisible {
+                petWindow.orderOut(nil)
+            }
+            if effectsWindow.hasActiveVisuals {
+                effectsWindow.forceOrderOut()
+            }
+        } else if isStarted && !petWindow.isVisible {
+            petWindow.orderFrontRegardless()
+        }
 
         if let shadowY = physics.shadowSurfaceY, !hidden {
             petWindow.updateShadow(

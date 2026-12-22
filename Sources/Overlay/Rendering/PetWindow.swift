@@ -43,7 +43,9 @@ public final class PetWindow: NSPanel {
         self.ignoresMouseEvents = false
         self.animationBehavior = .none
 
-        contentView.wantsLayer = true
+        if contentView.layer == nil {
+            contentView.wantsLayer = true
+        }
         self.contentView = contentView
         attachShadowLayer(to: contentView)
     }
@@ -71,6 +73,10 @@ public final class PetWindow: NSPanel {
         opacity: CGFloat,
         isHidden: Bool
     ) {
+        if shadowLayer.superlayer == nil, let view = contentView {
+            attachShadowLayer(to: view)
+        }
+
         let padding = Self.padding(for: characterSize)
         let side = round(characterSize + padding)
         let halfPadding = padding * 0.5
@@ -108,6 +114,10 @@ public final class PetWindow: NSPanel {
         characterSize: CGFloat,
         visible: Bool
     ) {
+        if shadowLayer.superlayer == nil, let view = contentView {
+            attachShadowLayer(to: view)
+        }
+
         let padding = Self.padding(for: characterSize)
         let side = round(characterSize + padding)
         let halfPadding = padding * 0.5
@@ -178,7 +188,7 @@ public final class PetWindow: NSPanel {
             "hidden": NSNull()
         ]
 
-        if let rootLayer = view.layer {
+        if let rootLayer = view.layer, shadowLayer.superlayer !== rootLayer {
             rootLayer.insertSublayer(shadowLayer, at: 0)
         }
     }

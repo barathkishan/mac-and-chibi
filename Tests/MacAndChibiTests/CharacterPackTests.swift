@@ -525,7 +525,7 @@ final class CharacterPackTests: XCTestCase {
         let dict = try XCTUnwrap(rawPlist as? [String: Any])
 
         XCTAssertEqual(dict["CFBundleIconFile"] as? String, "AppIcon")
-        XCTAssertEqual(dict["CFBundleShortVersionString"] as? String, "2.0.0")
+        XCTAssertEqual(dict["CFBundleShortVersionString"] as? String, "2.0.1")
         XCTAssertEqual(dict["CFBundleIdentifier"] as? String, "com.macandchibi.app")
         XCTAssertEqual(dict["LSUIElement"] as? Bool, true)
         XCTAssertEqual(dict["NSSupportsAutomaticTermination"] as? Bool, false)

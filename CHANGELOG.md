@@ -5,6 +5,21 @@ All notable changes to **Mac & Chibi** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-22
+
+### Fixed
+- **Invisible Companion Sprite (`PetCanvasView` & `PetWindow`):**
+  - Switched `PetCanvasView` to explicit AppKit layer-hosting (`self.layer = rootLayer` before `wantsLayer = true`) and added idempotent sublayer attachment in `init`, `viewDidMoveToWindow()`, `layout()`, and `setSpriteContents()`. Previously, `self.layer` was `nil` during `init(frame:)`, so `spriteLayer`, drop highlight rings, and `PetWindow.shadowLayer` were never attached to the window layer tree—leaving only `EffectsOverlayWindow` particles visible on screen.
+  - Updated `spriteLayer` filtering to `.trilinear` minification / `.linear` magnification for crisp high-clarity downscaling of 256×256 sprites.
+- **Frozen / Stuck Sleep (`Zzz`) and Music (`♪`) Particles (`PetOverlayController` & `EffectsOverlayWindow`):**
+  - Replaced window-bound `petWindow.displayLink` (which could stall on transparent/borderless panels across Space changes or fullscreen transitions) with a reliable adaptive `RunLoop.main` `.common`-mode timer (`60 Hz` active motion, `20 Hz` calm ambient particles/bubbles, `4 Hz / 1 Hz` coalesced Idle Sleep watchdog with GPU `CABasicAnimation` breathing).
+  - Fixed `stealthHide` ordering so effects are cleared and both windows are ordered out immediately instead of pausing the render loop before hiding.
+  - Added `EffectsCanvasView.clearAllVisuals()` so `forceOrderOut()` and hide transitions wipe `activeEffectState`, particle buffers, and dirty rects cleanly before ordering out.
+  - Ensured `renderCurrentFrame` re-orders `petWindow` front whenever transitioning back from hidden/offscreen to visible.
+- **False-Positive Music Vibing (`S32` CoreAudio Debounce):**
+  - Debounced `kAudioDevicePropertyDeviceIsRunningSomewhere` by `2.0s` and ignored muted output so brief system notification chimes do not trigger `.vibeToMusic`.
+- **Regression Tests:** Added 3 `@MainActor` XCTest regression checks covering immediate layer-hosting attachment, `EffectsOverlayWindow.forceOrderOut()` cleanup, and `nap` → `vibeToMusic` → `stealthHide` → `idleSit` transitions.
+
 ## [2.0.0] - 2026-12-22
 
 ### Added

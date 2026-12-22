@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import XCTest
@@ -337,5 +338,120 @@ final class V2SuperpowersTests: XCTestCase {
         XCTAssertEqual(registry.activePack.displayName, "Synthetic Hero")
         XCTAssertEqual(registry.activePack.abilityProfile.traversalStyle, .dashJump)
         XCTAssertNotNil(registry.activePack.spriteURL(for: .idle_sit))
+    }
+
+    // MARK: - 8. Rendering & Hide Regression Tests (v2.0.1)
+
+    @MainActor
+    func testPetCanvasViewLayerHostingAttachesSpriteAndShadowImmediately() {
+        let size: CGFloat = 68
+        let side = size + PetWindow.padding(for: size)
+        let canvas = PetCanvasView(frame: NSRect(x: 0, y: 0, width: side, height: side))
+        canvas.characterSize = size
+
+        XCTAssertNotNil(canvas.layer, "PetCanvasView must host a root CALayer immediately after init")
+        XCTAssertTrue(canvas.spriteLayer.superlayer === canvas.layer, "spriteLayer must be attached to root layer immediately")
+
+        let window = PetWindow(contentView: canvas, initialSize: size)
+        XCTAssertTrue(window.shadowLayer.superlayer === canvas.layer, "shadowLayer must be attached to root layer immediately")
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 32 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let testImage = ctx.makeImage()!
+        canvas.setSpriteContents(cgImage: testImage)
+
+        XCTAssertNotNil(canvas.spriteLayer.contents)
+        XCTAssertGreaterThan(canvas.spriteLayer.bounds.width, 0)
+        XCTAssertGreaterThan(canvas.spriteLayer.bounds.height, 0)
+    }
+
+    @MainActor
+    func testEffectsOverlayForceOrderOutClearsActiveVisuals() {
+        let overlay = EffectsOverlayWindow(screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900))
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 876),
+            playableFrame: CGRect(x: 0, y: 0, width: 1440, height: 876)
+        )
+        overlay.update(
+            dt: 0.05,
+            screen: screen,
+            characterBottomCenter: CGPoint(x: 500, y: 100),
+            characterSize: 68,
+            effectState: nil,
+            effectRenderer: nil,
+            traversalStyle: .dashJump,
+            particle: .zzz,
+            effectCue: .none,
+            bubbleText: "Zzz...",
+            isHidden: false
+        )
+        XCTAssertTrue(overlay.hasActiveVisuals)
+
+        overlay.forceOrderOut()
+        XCTAssertFalse(overlay.hasActiveVisuals)
+    }
+
+    @MainActor
+    func testOverlayStealthHideAndNapToIdleClearsEffectsCleanly() {
+        let pack = LuffyCharacterPack()
+        let controller = PetOverlayController(initialSize: 68)
+        let screen = ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 876),
+            playableFrame: CGRect(x: 0, y: 0, width: 1440, height: 876)
+        )
+        let world = WorldState(screen: screen)
+
+        controller.start()
+        defer { controller.stop() }
+
+        XCTAssertTrue(controller.debugHasAttachedSpriteLayer)
+
+        controller.update(
+            intent: .nap,
+            presentation: pack.presentation(for: .nap),
+            bubbleText: nil,
+            world: world,
+            pack: pack
+        )
+        XCTAssertTrue(controller.debugIsPetWindowVisible)
+
+        controller.update(
+            intent: .vibeToMusic,
+            presentation: pack.presentation(for: .vibeToMusic),
+            bubbleText: nil,
+            world: world,
+            pack: pack
+        )
+        XCTAssertTrue(controller.debugIsPetWindowVisible)
+
+        controller.update(
+            intent: .stealthHide,
+            presentation: pack.presentation(for: .stealthHide),
+            bubbleText: nil,
+            world: world,
+            pack: pack
+        )
+        XCTAssertFalse(controller.debugHasActiveOverlayEffects)
+        XCTAssertFalse(controller.debugIsPetWindowVisible)
+
+        controller.update(
+            intent: .idleSit,
+            presentation: pack.presentation(for: .idleSit),
+            bubbleText: nil,
+            world: world,
+            pack: pack
+        )
+        XCTAssertTrue(controller.debugIsPetWindowVisible)
+        XCTAssertTrue(controller.debugHasAttachedSpriteLayer)
     }
 }

@@ -29,6 +29,18 @@ private final class EffectsCanvasView: NSView {
 
     override var isOpaque: Bool { false }
 
+    func clearAllVisuals() {
+        activeEffectState = nil
+        particleSystem.reset()
+        lastEffectsDirtyRect = .null
+        if !bounds.isEmpty {
+            setNeedsDisplay(bounds)
+            if window != nil {
+                displayIfNeeded()
+            }
+        }
+    }
+
     func stepAndInvalidate(
         dt: TimeInterval,
         particleKind: ParticleKind,
@@ -180,7 +192,7 @@ public final class EffectsOverlayWindow: NSPanel {
         displayedBubbleText = nil
         bubbleView.alphaValue = 0
         bubbleView.isHidden = true
-        effectsCanvas.particleSystem.reset()
+        effectsCanvas.clearAllVisuals()
         orderOut(nil)
     }
 
@@ -286,6 +298,9 @@ public final class EffectsOverlayWindow: NSPanel {
                 }
             }
         } else if isOrderedOnScreen {
+            if isHidden {
+                effectsCanvas.clearAllVisuals()
+            }
             isOrderedOnScreen = false
             orderOut(nil)
         }

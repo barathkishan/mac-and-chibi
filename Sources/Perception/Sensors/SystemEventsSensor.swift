@@ -176,6 +176,7 @@ internal final class SystemEventsSensor {
 
     private static let spaceChangeDebounceInterval: TimeInterval = 1.2
     private static let focusPermissionRetryInterval: TimeInterval = 30.0
+    private static let universalMediaDebounceSeconds: TimeInterval = 2.0
 
     var onEvent: ((MacEvent) -> Void)?
 
@@ -184,6 +185,8 @@ internal final class SystemEventsSensor {
     private var isRunning = false
     private var outputVolume: Float = 0.5
     private var isMuted: Bool = false
+    private var rawOutputRunning: Bool = false
+    private var rawOutputRunningSince: Date?
     private var isUniversalMediaPlaying: Bool = false
     private var monitoredOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
 
@@ -249,6 +252,8 @@ internal final class SystemEventsSensor {
         guard isRunning else { return }
         isRunning = false
         monitoredOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        rawOutputRunning = false
+        rawOutputRunningSince = nil
         isUniversalMediaPlaying = false
         capsLockTypingSeconds = 0
         lastCapsLockKeyDownDate = nil
@@ -320,6 +325,21 @@ internal final class SystemEventsSensor {
         // S31: Safe mtime-cached read-only Focus / DND status.
         let isFocusModeActive = readIsFocusModeActive(now: now)
 
+        // S32: Debounce universal audio running flag to ignore brief system chimes & muted output.
+        if rawOutputRunning && !isMuted {
+            if rawOutputRunningSince == nil {
+                rawOutputRunningSince = now
+            }
+            isUniversalMediaPlaying = rawOutputRunningSince.map {
+                now.timeIntervalSince($0) >= Self.universalMediaDebounceSeconds
+            } ?? false
+        } else {
+            if !rawOutputRunning {
+                rawOutputRunningSince = nil
+            }
+            isUniversalMediaPlaying = false
+        }
+
         return Snapshot(
             outputVolume: outputVolume,
             isMuted: isMuted,
@@ -382,6 +402,8 @@ internal final class SystemEventsSensor {
             cleanupState.replaceDeviceAudioListeners([])
             outputVolume = 0.5
             isMuted = false
+            rawOutputRunning = false
+            rawOutputRunningSince = nil
             isUniversalMediaPlaying = false
             return
         }
@@ -389,7 +411,7 @@ internal final class SystemEventsSensor {
         let initialState = Self.readAudioState(for: deviceID)
         outputVolume = initialState.volume
         isMuted = initialState.isMuted
-        isUniversalMediaPlaying = initialState.isUniversalMediaPlaying
+        updateRawOutputRunning(initialState.isUniversalMediaPlaying, now: Date())
 
         let candidateAddresses: [AudioObjectPropertyAddress] = [
             AudioObjectPropertyAddress(
@@ -442,7 +464,7 @@ internal final class SystemEventsSensor {
                     }
                     self.outputVolume = updated.volume
                     self.isMuted = updated.isMuted
-                    self.isUniversalMediaPlaying = updated.isUniversalMediaPlaying
+                    self.updateRawOutputRunning(updated.isUniversalMediaPlaying, now: Date())
                 }
             }
 
@@ -459,6 +481,18 @@ internal final class SystemEventsSensor {
         }
 
         cleanupState.replaceDeviceAudioListeners(registrations)
+    }
+
+    private func updateRawOutputRunning(_ running: Bool, now: Date) {
+        rawOutputRunning = running
+        if running {
+            if rawOutputRunningSince == nil {
+                rawOutputRunningSince = now
+            }
+        } else {
+            rawOutputRunningSince = nil
+            isUniversalMediaPlaying = false
+        }
     }
 
     // MARK: - Focus / DND Mode (S31)
