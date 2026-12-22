@@ -12,18 +12,29 @@ public enum CompanionMood: String, CaseIterable, Sendable, Equatable {
 }
 
 /// Character-agnostic autonomous brain combining a 6-tier priority interrupt stack,
-/// motivational drives, cooldown/recency memory, shifting mood, and softmax utility sampling.
+/// motivational drives, hidden vitality metabolism, cooldown/recency memory,
+/// local state persistence, shifting mood, and softmax utility sampling.
 public final class UtilityCompanionBrain: CompanionBrain {
     public var characterWeights: PersonalityWeights
+    public var preferences: CompanionPreferences
     public private(set) var drives: BrainDrives
     public private(set) var memory: CooldownMemory
+    public private(set) var vitality: VitalitySystem
+    public private(set) var persistedState: PersistedBrainState
     public private(set) var isDragging: Bool = false
     public private(set) var isThrown: Bool = false
     public private(set) var currentMood: CompanionMood = .playful
+    public private(set) var latestCustomBubbleText: String?
     public var isUserHoveringNearby: Bool = false
 
+    public var vitalitySnapshot: VitalitySnapshot {
+        vitality.snapshot
+    }
+
+    private let memoryStore: BrainMemoryStore
     private var previousWorld: WorldState?
     private var lastTickTime: Date?
+    private var lastHourlyBucketRecordedAt: Date?
     private var thrownStartedAt: Date?
     private var moodExpiresAt: Date?
     private var activeAutonomousDwell: AutonomousDwell?
@@ -31,32 +42,64 @@ public final class UtilityCompanionBrain: CompanionBrain {
     private var consecutiveFloorActions: Int = 0
     private var lastWallSide: ScreenSide?
     private var lastPeekSide: ScreenSide?
+    private var lastWalkDirection: CGFloat?
+    private var hasCelebratedMarathonForSession: Bool = false
+    private var lastResolvedIntent: CompanionIntent = .idleSit
     private var rng: SeededPRNG
 
     private static let verticalCategories: Set<BehaviorCategory> = [
-        .wallClimb, .wallJumpBounce, .wallCling,
-        .menuBarHangPlay, .perchOnWindow, .peekFromNotch,
-        .peekFromWindowEdge
+        .wallClimb, .wallJumpBounce, .wallCling, .wallSlideDown,
+        .climbWindowToRooftop, .menuBarHangPlay, .perchOnWindow,
+        .peekFromNotch, .peekFromWindowEdge
     ]
 
     private static let floorCategories: Set<BehaviorCategory> = [
         .idleSit, .strollTo, .sprintTo, .walkTo,
-        .playfulEmote, .playfulStretch, .rubberBounceHop
+        .playfulEmote, .signatureFlourish, .acrobaticHop, .selfRecharge
     ]
 
     private static let hoverSafeGroundedCategories: Set<BehaviorCategory> = [
-        .idleSit, .strollTo, .sprintTo, .rubberBounceHop,
-        .playfulEmote, .playfulStretch
+        .idleSit, .strollTo, .sprintTo, .acrobaticHop,
+        .playfulEmote, .signatureFlourish, .selfRecharge
+    ]
+
+    private static let athleticCategories: Set<BehaviorCategory> = [
+        .sprintTo, .acrobaticHop, .wallJumpBounce, .wallClimb,
+        .wallCling, .climbWindowToRooftop, .menuBarHangPlay
     ]
 
     public init(
         characterWeights: PersonalityWeights = PersonalityWeights(),
         initialDrives: BrainDrives = BrainDrives(),
+        preferences: CompanionPreferences = CompanionPreferences(),
+        memoryStore: BrainMemoryStore? = nil,
         seed: UInt64? = nil
     ) {
         self.characterWeights = characterWeights
         self.drives = initialDrives
+        self.preferences = preferences
         self.memory = CooldownMemory()
+
+        if let memoryStore {
+            self.memoryStore = memoryStore
+        } else {
+            let isTestEnvironment = seed != nil
+                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            self.memoryStore = BrainMemoryStore(fileURL: nil, isEnabled: !isTestEnvironment)
+        }
+
+        if let loaded = self.memoryStore.load(now: Date()) {
+            self.persistedState = loaded
+            self.vitality = VitalitySystem(
+                stamina: loaded.stamina,
+                vitality: loaded.vitality,
+                isAutoRecharging: loaded.stamina < 0.28
+            )
+        } else {
+            self.persistedState = PersistedBrainState()
+            self.vitality = VitalitySystem()
+        }
+
         self.rng = SeededPRNG(seed: seed ?? UInt64.random(in: 1...UInt64.max))
         let moods = CompanionMood.allCases
         let idx = Int(self.rng.next() % UInt64(moods.count))
@@ -74,16 +117,53 @@ public final class UtilityCompanionBrain: CompanionBrain {
         lastTickTime = now
 
         memory.pruneExpired(at: now)
+        if memory.tier2EventOverride == nil {
+            latestCustomBubbleText = nil
+        }
         refreshMoodIfNeeded(at: now)
         refreshThrownTimeout(at: now)
         reconcileStateTransitions(from: previousWorld, to: world, now: now)
-        drives.update(from: world, deltaTime: dt, weights: characterWeights)
+
+        let clampedDT = min(max(dt, 0.0), 60.0)
+        let isDeepFocus = world.isDeepWorkTyping || (preferences.enableFocusQuiet && world.isFocusModeActive)
+        let isActive = world.idleSeconds < 120.0
+        persistedState.recordRhythmSample(
+            hour: world.currentHour,
+            dateKey: Self.localDateKey(for: now),
+            dt: clampedDT,
+            isDeepFocus: isDeepFocus,
+            isActive: isActive,
+            continuousActiveSeconds: world.continuousActiveSeconds
+        )
+        if world.continuousActiveSeconds < 300.0 {
+            hasCelebratedMarathonForSession = false
+        }
+        let isLearnedFocus = persistedState.isLearnedDeepFocusHour(world.currentHour)
+
+        drives.update(
+            from: world,
+            deltaTime: dt,
+            weights: characterWeights,
+            isLearnedDeepFocusHour: isLearnedFocus
+        )
+        vitality.update(
+            activeIntent: lastResolvedIntent,
+            world: world,
+            dt: clampedDT,
+            weights: characterWeights
+        )
 
         if !world.recentEvents.isEmpty {
             processEvents(world.recentEvents, world: world, now: now)
         }
 
-        let intent = resolveIntent(world: world, now: now)
+        let intent = resolveIntent(world: world, now: now, isLearnedDeepFocusHour: isLearnedFocus)
+        lastResolvedIntent = intent
+
+        recordHourlyActivityIfNeeded(world: world, now: now)
+        syncPersistedState(now: now)
+        _ = memoryStore.saveIfNeeded(persistedState, now: now)
+
         previousWorld = world
         return intent
     }
@@ -95,20 +175,41 @@ public final class UtilityCompanionBrain: CompanionBrain {
         world: WorldState,
         now: Date
     ) -> CompanionIntent? {
+        let isLearnedFocus = persistedState.isLearnedDeepFocusHour(world.currentHour)
         if let lastTickTime, now > lastTickTime {
             let dt = now.timeIntervalSince(lastTickTime)
-            drives.update(from: world, deltaTime: dt, weights: characterWeights)
+            drives.update(
+                from: world,
+                deltaTime: dt,
+                weights: characterWeights,
+                isLearnedDeepFocusHour: isLearnedFocus
+            )
+            vitality.update(
+                activeIntent: lastResolvedIntent,
+                world: world,
+                dt: dt,
+                weights: characterWeights
+            )
             self.lastTickTime = now
         } else if lastTickTime == nil {
+            vitality.update(
+                activeIntent: lastResolvedIntent,
+                world: world,
+                dt: 0.0,
+                weights: characterWeights
+            )
             self.lastTickTime = now
         }
 
         memory.pruneExpired(at: now)
+        if memory.tier2EventOverride == nil {
+            latestCustomBubbleText = nil
+        }
         refreshMoodIfNeeded(at: now)
         refreshThrownTimeout(at: now)
 
         // Tier 0 privacy & immersion blocks interactive overrides cleanly.
-        if world.isScreenSharingActive || world.isFullScreenActive {
+        if PriorityInterruptStack.isTier0Blocked(world: world, preferences: preferences) {
             if case .userDragEnded = event {
                 isDragging = false
             }
@@ -128,6 +229,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
             pendingChain.removeAll()
             drives.applyEvents([event], weights: characterWeights)
             memory.recordFired(.dangling, at: now)
+            lastResolvedIntent = .dangling
             return .dangling
 
         case .userDragEnded:
@@ -137,7 +239,10 @@ public final class UtilityCompanionBrain: CompanionBrain {
             activeAutonomousDwell = nil
             pendingChain.removeAll()
             drives.applyEvents([event], weights: characterWeights)
+            vitality.recordExertionImpulse(amount: 0.06, isThrow: true)
+            persistedState.recordThrow()
             memory.recordFired(.thrown, at: now)
+            lastResolvedIntent = .thrown
             return .thrown
 
         case .throwSettled:
@@ -146,33 +251,67 @@ public final class UtilityCompanionBrain: CompanionBrain {
             activeAutonomousDwell = nil
             pendingChain.removeAll()
             drives.applyEvents([event], weights: characterWeights)
-            return resolveIntent(world: world, now: now)
+            let continuation = resolveIntent(world: world, now: now, isLearnedDeepFocusHour: isLearnedFocus)
+            lastResolvedIntent = continuation
+            return continuation
 
-        case .contentDroppedToClipboard:
+        case .dropProcessingStarted(let kind):
             drives.applyEvents([event], weights: characterWeights)
             activeAutonomousDwell = nil
             pendingChain.removeAll()
+            let intent = CompanionIntent.processingDrop(kind: kind)
             memory.tier1Override = TimedIntentOverride(
-                intent: .clipboardCaught,
+                intent: intent,
                 startedAt: now,
-                duration: Constants.clipboardCaughtDuration
+                duration: 30.0
+            )
+            memory.recordFired(.processingDrop, at: now)
+            if isDragging {
+                lastResolvedIntent = .dangling
+                return .dangling
+            }
+            if isThrown {
+                lastResolvedIntent = .thrown
+                return .thrown
+            }
+            lastResolvedIntent = intent
+            return intent
+
+        case .contentDroppedToClipboard(let kind):
+            drives.applyEvents([event], weights: characterWeights)
+            activeAutonomousDwell = nil
+            pendingChain.removeAll()
+            let intent = CompanionIntent.clipboardCaught(kind: kind)
+            memory.tier1Override = TimedIntentOverride(
+                intent: intent,
+                startedAt: now,
+                duration: BrainTimingConstants.clipboardCaughtDuration
             )
             memory.recordFired(.clipboardCaught, at: now)
-            if isDragging { return .dangling }
-            if isThrown { return .thrown }
-            return .clipboardCaught
+            if isDragging {
+                lastResolvedIntent = .dangling
+                return .dangling
+            }
+            if isThrown {
+                lastResolvedIntent = .thrown
+                return .thrown
+            }
+            lastResolvedIntent = intent
+            return intent
 
         case .userDoubleClicked:
             drives.applyEvents([event], weights: characterWeights)
             pendingChain.removeAll()
             if isDragging || isThrown { return nil }
             activeAutonomousDwell = nil
+            persistedState.recordPet()
             memory.tier1Override = TimedIntentOverride(
                 intent: .doubleClickReact,
                 startedAt: now,
-                duration: Constants.doubleClickDuration
+                duration: BrainTimingConstants.doubleClickDuration
             )
             memory.recordFired(.doubleClickReact, at: now)
+            lastResolvedIntent = .doubleClickReact
             return .doubleClickReact
 
         case .userHoverLingered:
@@ -192,9 +331,10 @@ public final class UtilityCompanionBrain: CompanionBrain {
             memory.tier1Override = TimedIntentOverride(
                 intent: intent,
                 startedAt: now,
-                duration: Constants.teaseCursorDuration
+                duration: BrainTimingConstants.teaseCursorDuration
             )
-            memory.recordFired(.teaseCursor, cooldown: Constants.teaseCursorCooldown, at: now)
+            memory.recordFired(.teaseCursor, cooldown: BrainTimingConstants.teaseCursorCooldown, at: now)
+            lastResolvedIntent = intent
             return intent
 
         case .userCursorApproachedFast:
@@ -202,24 +342,40 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 return nil
             }
             drives.applyEvents([event], weights: characterWeights)
+            lastResolvedIntent = intent
             return intent
 
         default:
             drives.applyEvents([event], weights: characterWeights)
             processEvents([event], world: world, now: now)
-            if isDragging { return .dangling }
-            if isThrown { return .thrown }
+            if isDragging {
+                lastResolvedIntent = .dangling
+                return .dangling
+            }
+            if isThrown {
+                lastResolvedIntent = .thrown
+                return .thrown
+            }
             if let activeTier1 = memory.tier1Override, activeTier1.isActive(at: now) {
                 return nil
             }
             if let tier2 = memory.tier2EventOverride, tier2.isActive(at: now) {
+                lastResolvedIntent = tier2.intent
                 return tier2.intent
             }
             if let full = memory.fullEnergyOverride, full.isActive(at: now) {
+                lastResolvedIntent = full.intent
                 return full.intent
             }
             return nil
         }
+    }
+
+    /// Immediately flushes hidden vitality and interaction memory to atomic local storage (quit/sleep).
+    public func saveState() {
+        let timestamp = lastTickTime ?? Date()
+        syncPersistedState(now: timestamp)
+        _ = memoryStore.save(persistedState, now: timestamp)
     }
 
     // MARK: - Transition & Event Processing
@@ -229,18 +385,18 @@ public final class UtilityCompanionBrain: CompanionBrain {
         to current: WorldState,
         now: Date
     ) {
-        // S9: Full-screen exit transition triggers brief peekBackIn (~1.5s)
+        // Full-screen exit transition triggers brief peekBackIn (~1.5s)
         if previous?.isFullScreenActive == true && !current.isFullScreenActive {
             memory.peekBackInOverride = TimedIntentOverride(
                 intent: .peekBackIn,
                 startedAt: now,
-                duration: Constants.peekBackInDuration
+                duration: BrainTimingConstants.peekBackInDuration
             )
             memory.recordFired(.peekBackIn, at: now)
             activeAutonomousDwell = nil
             pendingChain.removeAll()
         }
-        if current.isFullScreenActive || current.isScreenSharingActive {
+        if PriorityInterruptStack.isTier0Blocked(world: current, preferences: preferences) {
             memory.peekBackInOverride = nil
             isDragging = false
             isThrown = false
@@ -249,12 +405,12 @@ public final class UtilityCompanionBrain: CompanionBrain {
             pendingChain.removeAll()
         }
 
-        // S24: Mute transition false -> true
+        // Mute transition false -> true
         if previous?.isMuted == false && current.isMuted {
             memory.volumeMutedOverride = TimedIntentOverride(
                 intent: .reactVolumeMuted,
                 startedAt: now,
-                duration: Constants.volumeMutedDuration
+                duration: BrainTimingConstants.volumeMutedDuration
             )
             memory.recordFired(.reactVolumeMuted, at: now)
             memory.volumeLoudOverride = nil
@@ -264,12 +420,12 @@ public final class UtilityCompanionBrain: CompanionBrain {
             memory.volumeMutedOverride = nil
         }
 
-        // S24: Cancel loud-volume hold if volume dropped or muted
+        // Cancel loud-volume hold if volume dropped or muted
         if current.outputVolume < 0.85 || current.isMuted {
             memory.volumeLoudOverride = nil
         }
 
-        // S4: Full-charge cycle reset when battery meaningfully discharges
+        // Full-charge cycle reset when battery meaningfully discharges
         if current.power.hasBattery {
             let dischargedSignificantly = current.power.percentage <= 94
                 || (!current.power.isPluggedIn && current.power.percentage < 98)
@@ -281,7 +437,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
             }
         }
 
-        // S12: Reconnecting Wi-Fi clears offline state & allows fresh detection next disconnect
+        // Reconnecting Wi-Fi clears offline state & allows fresh detection next disconnect
         if current.isWiFiConnected {
             if previous?.isWiFiConnected == false {
                 memory.clearCooldown(for: .networkLost)
@@ -289,13 +445,13 @@ public final class UtilityCompanionBrain: CompanionBrain {
             memory.networkLostOverride = nil
         }
 
-        // S23: Leaving search bar cleanly resets autonomous dwell for immediate transition
+        // Leaving search bar cleanly resets autonomous dwell for immediate transition
         if previous?.searchBarFrame != nil && current.searchBarFrame == nil {
             activeAutonomousDwell = nil
             pendingChain.removeAll()
         }
 
-        // S29: Toggling Caps Lock off clears override and cooldown immediately so re-enabling reacts at once
+        // Toggling Caps Lock off clears override and cooldown immediately so re-enabling reacts at once
         if !current.isCapsLockOn {
             if previous?.isCapsLockOn == true {
                 memory.clearCooldown(for: .reactCapsLockYelling)
@@ -305,11 +461,13 @@ public final class UtilityCompanionBrain: CompanionBrain {
     }
 
     private func processEvents(_ events: [MacEvent], world: WorldState, now: Date) {
+        let tier0Blocked = PriorityInterruptStack.isTier0Blocked(world: world, preferences: preferences)
+
         for event in events {
             switch event {
             // Tier 1 User Interactions
             case .userDragStarted:
-                guard !world.isScreenSharingActive && !world.isFullScreenActive else { continue }
+                guard !tier0Blocked else { continue }
                 isDragging = true
                 isThrown = false
                 thrownStartedAt = nil
@@ -318,7 +476,7 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 memory.recordFired(.dangling, at: now)
 
             case .userDragEnded:
-                guard !world.isScreenSharingActive && !world.isFullScreenActive else {
+                guard !tier0Blocked else {
                     isDragging = false
                     continue
                 }
@@ -327,6 +485,8 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 thrownStartedAt = now
                 activeAutonomousDwell = nil
                 pendingChain.removeAll()
+                vitality.recordExertionImpulse(amount: 0.06, isThrow: true)
+                persistedState.recordThrow()
                 memory.recordFired(.thrown, at: now)
 
             case .throwSettled:
@@ -335,32 +495,44 @@ public final class UtilityCompanionBrain: CompanionBrain {
                 activeAutonomousDwell = nil
                 pendingChain.removeAll()
 
-            case .contentDroppedToClipboard:
-                guard !world.isScreenSharingActive && !world.isFullScreenActive else { continue }
+            case .dropProcessingStarted(let kind):
+                guard !tier0Blocked else { continue }
                 activeAutonomousDwell = nil
                 pendingChain.removeAll()
                 memory.tier1Override = TimedIntentOverride(
-                    intent: .clipboardCaught,
+                    intent: .processingDrop(kind: kind),
                     startedAt: now,
-                    duration: Constants.clipboardCaughtDuration
+                    duration: 30.0
+                )
+                memory.recordFired(.processingDrop, at: now)
+
+            case .contentDroppedToClipboard(let kind):
+                guard !tier0Blocked else { continue }
+                activeAutonomousDwell = nil
+                pendingChain.removeAll()
+                memory.tier1Override = TimedIntentOverride(
+                    intent: .clipboardCaught(kind: kind),
+                    startedAt: now,
+                    duration: BrainTimingConstants.clipboardCaughtDuration
                 )
                 memory.recordFired(.clipboardCaught, at: now)
 
             case .userDoubleClicked:
-                guard !world.isScreenSharingActive && !world.isFullScreenActive else { continue }
+                guard !tier0Blocked else { continue }
                 if !isDragging {
                     activeAutonomousDwell = nil
                     pendingChain.removeAll()
+                    persistedState.recordPet()
                     memory.tier1Override = TimedIntentOverride(
                         intent: .doubleClickReact,
                         startedAt: now,
-                        duration: Constants.doubleClickDuration
+                        duration: BrainTimingConstants.doubleClickDuration
                     )
                     memory.recordFired(.doubleClickReact, at: now)
                 }
 
             case .userHoverLingered:
-                guard !world.isScreenSharingActive && !world.isFullScreenActive else { continue }
+                guard !tier0Blocked else { continue }
                 if !isDragging && !memory.isOnCooldown(.teaseCursor, at: now) {
                     let hasHigherTier1 = memory.tier1Override?.isActive(at: now) == true
                         && memory.tier1Override?.intent.behaviorCategory != .teaseCursor
@@ -371,9 +543,9 @@ public final class UtilityCompanionBrain: CompanionBrain {
                         memory.tier1Override = TimedIntentOverride(
                             intent: intent,
                             startedAt: now,
-                            duration: Constants.teaseCursorDuration
+                            duration: BrainTimingConstants.teaseCursorDuration
                         )
-                        memory.recordFired(.teaseCursor, cooldown: Constants.teaseCursorCooldown, at: now)
+                        memory.recordFired(.teaseCursor, cooldown: BrainTimingConstants.teaseCursorCooldown, at: now)
                     }
                 }
 
@@ -384,39 +556,39 @@ public final class UtilityCompanionBrain: CompanionBrain {
             case .remoteClipboardSynced:
                 triggerTier2Event(
                     .remoteClipboardCaught,
-                    duration: Constants.remoteClipboardDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.remoteClipboardDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .screenshotTaken:
                 triggerTier2Event(
                     .photobombPose,
-                    duration: Constants.photobombDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.photobombDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .appCrashed:
                 triggerTier2Event(
                     .reactAppCrashed,
-                    duration: Constants.appCrashedDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.appCrashedDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .systemWokeUp(let hour):
                 triggerTier2Event(
                     .greetWakeUp(isEarlyMorning: hour < 7),
-                    duration: Constants.wakeGreetingDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.wakeGreetingDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .themeChanged(let isLight):
                 triggerTier2Event(
                     .reactThemeFlash(isLight: isLight),
-                    duration: Constants.themeFlashDuration,
+                    duration: BrainTimingConstants.themeFlashDuration,
                     cooldown: 0.5,
                     at: now
                 )
@@ -424,39 +596,39 @@ public final class UtilityCompanionBrain: CompanionBrain {
             case .trashEmptied:
                 triggerTier2Event(
                     .celebrateCleanup,
-                    duration: Constants.cleanupDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.cleanupDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .newDownloadArrived:
                 triggerTier2Event(
                     .newDownloadArrived,
-                    duration: Constants.downloadDuration,
-                    cooldown: Constants.downloadCooldown,
+                    duration: BrainTimingConstants.downloadDuration,
+                    cooldown: BrainTimingConstants.downloadCooldown,
                     at: now
                 )
 
             case .bluetoothAudioConnected:
                 triggerTier2Event(
                     .audioDeviceConnected,
-                    duration: Constants.audioDeviceDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.audioDeviceDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .externalVolumeMounted:
                 triggerTier2Event(
                     .externalDeviceMounted,
-                    duration: Constants.externalDeviceDuration,
-                    cooldown: Constants.shortEventDebounce,
+                    duration: BrainTimingConstants.externalDeviceDuration,
+                    cooldown: BrainTimingConstants.shortEventDebounce,
                     at: now
                 )
 
             case .chargerConnected:
                 triggerTier2Event(
                     .relievedPowerConnected,
-                    duration: Constants.chargerConnectedDuration,
+                    duration: BrainTimingConstants.chargerConnectedDuration,
                     cooldown: 3.0,
                     at: now
                 )
@@ -466,10 +638,11 @@ public final class UtilityCompanionBrain: CompanionBrain {
                     activeAutonomousDwell = nil
                     pendingChain.removeAll()
                     memory.tier2EventOverride = nil
+                    latestCustomBubbleText = nil
                     memory.fullEnergyOverride = TimedIntentOverride(
                         intent: .celebrateFullEnergy,
                         startedAt: now,
-                        duration: Constants.fullEnergyDuration
+                        duration: BrainTimingConstants.fullEnergyDuration
                     )
                     memory.markFullChargeCelebrated()
                     memory.recordFired(.celebrateFullEnergy, at: now)
@@ -478,16 +651,97 @@ public final class UtilityCompanionBrain: CompanionBrain {
             case .heavyTaskFinished(let duration):
                 triggerTier2Event(
                     .celebrateMilestone(rareHype: duration >= 25.0),
-                    duration: Constants.milestoneDuration,
-                    cooldown: 8.0,
+                    duration: BrainTimingConstants.milestoneDuration,
+                    cooldown: BrainTimingConstants.milestoneCooldown,
                     at: now
                 )
+                maybeRecordMarathonSurvivor(world: world, now: now)
+
+            case .devBuildFinished(_, let duration):
+                triggerTier2Event(
+                    .celebrateMilestone(rareHype: duration >= 25.0),
+                    duration: BrainTimingConstants.milestoneDuration,
+                    cooldown: BrainTimingConstants.milestoneCooldown,
+                    at: now
+                )
+                maybeRecordMarathonSurvivor(world: world, now: now)
+
+            case .webhookEvent(let kind, let title, let message):
+                let bubbleText = Self.sanitizeCustomBubbleText(title: title, message: message)
+                switch kind {
+                case .buildSuccess:
+                    triggerTier2Event(
+                        .celebrateMilestone(rareHype: true),
+                        duration: BrainTimingConstants.webhookBuildSuccessDuration,
+                        cooldown: BrainTimingConstants.milestoneCooldown,
+                        customBubbleText: bubbleText,
+                        at: now
+                    )
+                    maybeRecordMarathonSurvivor(world: world, now: now)
+                case .buildFailed:
+                    triggerTier2Event(
+                        .reactAppCrashed,
+                        duration: BrainTimingConstants.webhookBuildFailedDuration,
+                        cooldown: BrainTimingConstants.shortEventDebounce,
+                        customBubbleText: bubbleText,
+                        at: now
+                    )
+                case .agentDone:
+                    triggerTier2Event(
+                        .agentNotification(needsInput: false),
+                        duration: BrainTimingConstants.webhookAgentDoneDuration,
+                        cooldown: BrainTimingConstants.shortEventDebounce,
+                        customBubbleText: bubbleText,
+                        at: now
+                    )
+                case .agentWaiting:
+                    let alreadyWaiting = memory.tier2EventOverride?.isActive(at: now) == true
+                        && memory.tier2EventOverride?.intent == .agentNotification(needsInput: true)
+                    triggerTier2Event(
+                        .agentNotification(needsInput: true),
+                        duration: BrainTimingConstants.webhookAgentWaitingDuration,
+                        cooldown: BrainTimingConstants.shortEventDebounce,
+                        customBubbleText: bubbleText,
+                        bypassCooldown: !alreadyWaiting,
+                        at: now
+                    )
+                }
+
+            case .remoteServerGamingModeChanged(let isGaming):
+                if isGaming {
+                    triggerTier2Event(
+                        .remoteServerPaused,
+                        duration: BrainTimingConstants.remoteServerPausedDuration,
+                        cooldown: BrainTimingConstants.shortEventDebounce,
+                        customBubbleText: nil,
+                        at: now
+                    )
+                }
+
+            case .remoteServerJobFinished(_, let duration):
+                triggerTier2Event(
+                    .celebrateMilestone(rareHype: duration >= 25.0),
+                    duration: BrainTimingConstants.remoteServerJobDuration,
+                    cooldown: BrainTimingConstants.milestoneCooldown,
+                    customBubbleText: nil,
+                    at: now
+                )
+                maybeRecordMarathonSurvivor(world: world, now: now)
 
             case .userReturnedFromAFK:
                 triggerTier2Event(
                     .wakeStartled,
-                    duration: Constants.wakeStartledDuration,
+                    duration: BrainTimingConstants.wakeStartledDuration,
                     cooldown: 4.0,
+                    at: now
+                )
+
+            case .spaceChanged:
+                guard !tier0Blocked else { continue }
+                triggerTier2Event(
+                    .braceWind,
+                    duration: BrainTimingConstants.braceWindDuration,
+                    cooldown: BrainTimingConstants.braceWindCooldown,
                     at: now
                 )
             }
@@ -495,7 +749,10 @@ public final class UtilityCompanionBrain: CompanionBrain {
     }
 
     private func tryTriggerDodgeCursor(world: WorldState, now: Date) -> CompanionIntent? {
-        guard !world.isScreenSharingActive && !world.isFullScreenActive && !world.isDeepWorkTyping else {
+        guard !PriorityInterruptStack.isTier0Blocked(world: world, preferences: preferences),
+              !world.isDeepWorkTyping,
+              !(preferences.enableFocusQuiet && world.isFocusModeActive),
+              !(preferences.enableCallQuiet && world.isCameraOrMicActive) else {
             return nil
         }
         guard !isDragging && !isThrown else { return nil }
@@ -515,9 +772,9 @@ public final class UtilityCompanionBrain: CompanionBrain {
         memory.tier1Override = TimedIntentOverride(
             intent: intent,
             startedAt: now,
-            duration: Constants.dodgeCursorDuration
+            duration: BrainTimingConstants.dodgeCursorDuration
         )
-        memory.recordFired(.dodgeCursor, cooldown: Constants.dodgeCursorCooldown, at: now)
+        memory.recordFired(.dodgeCursor, cooldown: BrainTimingConstants.dodgeCursorCooldown, at: now)
         return intent
     }
 
@@ -525,10 +782,12 @@ public final class UtilityCompanionBrain: CompanionBrain {
         _ intent: CompanionIntent,
         duration: TimeInterval,
         cooldown: TimeInterval,
+        customBubbleText: String? = nil,
+        bypassCooldown: Bool = false,
         at now: Date
     ) {
         let category = intent.behaviorCategory
-        guard !memory.isOnCooldown(category, at: now) else { return }
+        guard bypassCooldown || !memory.isOnCooldown(category, at: now) else { return }
         activeAutonomousDwell = nil
         pendingChain.removeAll()
         memory.tier2EventOverride = TimedIntentOverride(
@@ -536,195 +795,70 @@ public final class UtilityCompanionBrain: CompanionBrain {
             startedAt: now,
             duration: duration
         )
+        latestCustomBubbleText = customBubbleText
         memory.recordFired(category, cooldown: cooldown, at: now)
     }
 
-    // MARK: - Priority Interrupt Stack (Tiers 0 -> 5)
-
-    private func resolveIntent(world: WorldState, now: Date) -> CompanionIntent {
-        if let override = resolvePreemptionIntent(world: world, now: now) {
-            pendingChain.removeAll()
-            return override
+    private func maybeRecordMarathonSurvivor(world: WorldState, now: Date) {
+        guard world.continuousActiveSeconds >= 10_800.0,
+              !hasCelebratedMarathonForSession else {
+            return
         }
-        // Tier 5: Organic Autonomous Life (Utility Scoring + Dwell Timers)
-        return resolveAutonomousIntent(world: world, now: now)
+        hasCelebratedMarathonForSession = true
+        persistedState.marathonSessionsCompleted += 1
+        let activeTier2Remaining = max(0.0, memory.tier2EventOverride?.expiresAt.timeIntervalSince(now) ?? 0.0)
+        memory.celebrateMarathonOverride = TimedIntentOverride(
+            intent: .celebrateMarathonSurvived,
+            startedAt: now,
+            duration: activeTier2Remaining + BrainTimingConstants.celebrateMarathonDuration
+        )
+        memory.recordFired(.celebrateMarathonSurvived, at: now)
     }
 
-    private func resolvePreemptionIntent(world: WorldState, now: Date) -> CompanionIntent? {
-        // Tier 0: Privacy & Immersion
-        if world.isScreenSharingActive {
-            return .stealthHide
-        }
-        if world.isFullScreenActive {
-            return .fleeOffscreen
-        }
-        if let peek = memory.peekBackInOverride, peek.isActive(at: now) {
-            return peek.intent
-        }
+    // MARK: - Priority Stack Dispatch (Tiers 0 -> 5)
 
-        // Tier 1: Direct User Interactions
-        if isDragging {
-            return .dangling
-        }
+    private func resolveIntent(
+        world: WorldState,
+        now: Date,
+        isLearnedDeepFocusHour: Bool
+    ) -> CompanionIntent {
         if isThrown {
             refreshThrownTimeout(at: now)
-            if isThrown {
-                return .thrown
+        }
+        var didTriggerMarathon = false
+        if let resolution = PriorityInterruptStack.resolve(
+            world: world,
+            now: now,
+            preferences: preferences,
+            isDragging: isDragging,
+            isThrown: isThrown,
+            vitalitySnapshot: vitality.snapshot,
+            isOnLateNightStreak: persistedState.isOnLateNightStreak,
+            hasCelebratedMarathonForSession: &hasCelebratedMarathonForSession,
+            didTriggerMarathonCelebration: &didTriggerMarathon,
+            memory: &memory
+        ) {
+            if didTriggerMarathon {
+                persistedState.marathonSessionsCompleted += 1
             }
-        }
-        if let tier1 = memory.tier1Override, tier1.isActive(at: now) {
-            return tier1.intent
-        }
-
-        // Tier 2: Discrete Mac Events & Timed Celebrations
-        if let tier2 = memory.tier2EventOverride, tier2.isActive(at: now) {
-            return tier2.intent
-        }
-        if let fullEnergy = memory.fullEnergyOverride, fullEnergy.isActive(at: now) {
-            let lowBattery = world.power.hasBattery && !world.power.isPluggedIn && world.power.percentage < 20
-            if lowBattery {
-                memory.fullEnergyOverride = nil
-            } else {
-                return fullEnergy.intent
-            }
-        }
-
-        // Tier 3: Ongoing Urgent Mac States
-        if world.power.hasBattery && !world.power.isPluggedIn {
-            if world.power.percentage < 10 {
+            if resolution.clearsAutonomousDwell {
                 activeAutonomousDwell = nil
-                return .warnCriticalBattery(anchor: .batteryIcon)
             }
-            if world.power.percentage < 20 {
-                activeAutonomousDwell = nil
-                return .warnLowBattery(anchor: .batteryIcon)
-            }
+            pendingChain.removeAll()
+            return resolution.intent
         }
-
-        if let searchFrame = world.searchBarFrame, searchFrame.width > 0, searchFrame.height > 0 {
-            activeAutonomousDwell = nil
-            return .perchOnSearchBar(searchFrame)
+        if didTriggerMarathon {
+            persistedState.marathonSessionsCompleted += 1
         }
-
-        if world.outputVolume >= 0.90 && !world.isMuted {
-            if let loud = memory.volumeLoudOverride, loud.isActive(at: now) {
-                return loud.intent
-            }
-            if !memory.isOnCooldown(.reactVolumeLoud, at: now) {
-                activeAutonomousDwell = nil
-                let override = TimedIntentOverride(
-                    intent: .reactVolumeLoud,
-                    startedAt: now,
-                    duration: Constants.volumeLoudDuration
-                )
-                memory.volumeLoudOverride = override
-                memory.recordFired(.reactVolumeLoud, cooldown: Constants.volumeLoudCooldown, at: now)
-                return override.intent
-            }
-        }
-
-        if world.isMuted, let muted = memory.volumeMutedOverride, muted.isActive(at: now) {
-            activeAutonomousDwell = nil
-            return muted.intent
-        }
-
-        if world.isCapsLockOn, let caps = memory.capsLockOverride, caps.isActive(at: now) {
-            return caps.intent
-        }
-        if world.isCapsLockOn && world.capsLockTypingSeconds >= 0.8
-            && !memory.isOnCooldown(.reactCapsLockYelling, at: now) {
-            activeAutonomousDwell = nil
-            let override = TimedIntentOverride(
-                intent: .reactCapsLockYelling,
-                startedAt: now,
-                duration: Constants.capsLockDuration
-            )
-            memory.capsLockOverride = override
-            memory.recordFired(.reactCapsLockYelling, cooldown: Constants.capsLockCooldown, at: now)
-            return override.intent
-        }
-
-        if world.sustainedHighCPUSeconds >= 8.0 {
-            activeAutonomousDwell = nil
-            return .highLoadExertion
-        }
-
-        if world.thermal == .serious || world.thermal == .critical {
-            activeAutonomousDwell = nil
-            return .overheated
-        }
-
-        if !world.isWiFiConnected {
-            if let net = memory.networkLostOverride, net.isActive(at: now) {
-                return net.intent
-            }
-            if !memory.isOnCooldown(.networkLost, at: now) {
-                activeAutonomousDwell = nil
-                let override = TimedIntentOverride(
-                    intent: .networkLost(anchor: .wifiIcon),
-                    startedAt: now,
-                    duration: Constants.networkLostDuration
-                )
-                memory.networkLostOverride = override
-                memory.recordFired(.networkLost, cooldown: Constants.networkLostCooldown, at: now)
-                return override.intent
-            }
-        }
-
-        // Tier 4: Human Rhythm & Ambient
-        if world.idleSeconds >= 300.0 {
-            activeAutonomousDwell = nil
-            return .nap
-        }
-
-        if world.isDeepWorkTyping {
-            activeAutonomousDwell = nil
-            return .quietRespect
-        }
-
-        if world.isMusicPlaying {
-            activeAutonomousDwell = nil
-            return .vibeToMusic
-        }
-
-        if let breakOverride = memory.suggestBreakOverride, breakOverride.isActive(at: now) {
-            return breakOverride.intent
-        }
-        if world.continuousActiveSeconds >= 5400.0
-            && !memory.isOnCooldown(.suggestBreak, at: now) {
-            activeAutonomousDwell = nil
-            let override = TimedIntentOverride(
-                intent: .suggestBreak,
-                startedAt: now,
-                duration: Constants.suggestBreakDuration
-            )
-            memory.suggestBreakOverride = override
-            memory.recordFired(.suggestBreak, cooldown: Constants.suggestBreakCooldown, at: now)
-            return override.intent
-        }
-
-        if let sleepyOverride = memory.sleepyNightOverride, sleepyOverride.isActive(at: now) {
-            return sleepyOverride.intent
-        }
-        if world.currentHour >= 1 && world.currentHour < 5
-            && world.idleSeconds < 120.0
-            && !memory.isOnCooldown(.sleepyNightMood, at: now) {
-            activeAutonomousDwell = nil
-            let override = TimedIntentOverride(
-                intent: .sleepyNightMood,
-                startedAt: now,
-                duration: Constants.sleepyNightDuration
-            )
-            memory.sleepyNightOverride = override
-            memory.recordFired(.sleepyNightMood, cooldown: Constants.sleepyNightCooldown, at: now)
-            return override.intent
-        }
-
-        // No Tiers 0-4 override active
-        return nil
+        // Tier 5: Organic Autonomous Life (Utility Scoring + Dwell Timers)
+        return resolveAutonomousIntent(
+            world: world,
+            now: now,
+            isLearnedDeepFocusHour: isLearnedDeepFocusHour
+        )
     }
 
-    // MARK: - Tier 5 Utility Scorer
+    // MARK: - Tier 5 Autonomous Dwell & Chains
 
     private struct AutonomousDwell {
         var intent: CompanionIntent
@@ -732,7 +866,11 @@ public final class UtilityCompanionBrain: CompanionBrain {
         let expiresAt: Date
     }
 
-    private func resolveAutonomousIntent(world: WorldState, now: Date) -> CompanionIntent {
+    private func resolveAutonomousIntent(
+        world: WorldState,
+        now: Date,
+        isLearnedDeepFocusHour: Bool
+    ) -> CompanionIntent {
         if isUserHoveringNearby {
             pendingChain.removeAll()
             if let current = activeAutonomousDwell,
@@ -768,16 +906,41 @@ public final class UtilityCompanionBrain: CompanionBrain {
         }
 
         let chosen: CompanionIntent
+        let isConfusedReverseStroll: Bool
         let cameFromChain: Bool
         if let queued = popNextValidChainIntent(world: world, now: now) {
             chosen = queued
+            isConfusedReverseStroll = false
             cameFromChain = true
         } else {
-            chosen = selectNextAutonomousIntent(world: world, now: now)
+            let context = UtilityScoringContext(
+                world: world,
+                now: now,
+                drives: drives,
+                weights: characterWeights,
+                preferences: preferences,
+                vitality: vitality,
+                mood: currentMood,
+                warmthBias: persistedState.warmthBias,
+                consecutiveFloorActions: consecutiveFloorActions,
+                lastWallSide: lastWallSide,
+                lastPeekSide: lastPeekSide,
+                lastWalkDirection: lastWalkDirection,
+                isLearnedDeepFocusHour: isLearnedDeepFocusHour,
+                memory: memory
+            )
+            let selection = UtilityScorer.selectNextIntent(context: context, rng: &rng)
+            chosen = selection.intent
+            isConfusedReverseStroll = selection.isConfusedReverseStroll
             cameFromChain = false
         }
 
-        let dwellSeconds = nextDwellDuration(for: chosen)
+        let dwellSeconds = UtilityScorer.nextDwellDuration(
+            for: chosen,
+            isConfusedReverseStroll: isConfusedReverseStroll,
+            weights: characterWeights,
+            rng: &rng
+        )
         activeAutonomousDwell = AutonomousDwell(
             intent: chosen,
             startedAt: now,
@@ -791,53 +954,92 @@ public final class UtilityCompanionBrain: CompanionBrain {
             consecutiveFloorActions += 1
         }
 
+        recordAutonomousSelection(chosen, world: world, now: now)
+
+        if !cameFromChain {
+            maybeEnqueueAdventureChain(
+                after: chosen,
+                wasConfusedStroll: isConfusedReverseStroll,
+                world: world,
+                now: now
+            )
+        }
+
+        return chosen
+    }
+
+    private func recordAutonomousSelection(_ chosen: CompanionIntent, world: WorldState, now: Date) {
         switch chosen {
         case .perchOnWindow(let window):
             memory.recordWindowPerch(windowID: window.windowID, at: now)
             memory.recordAutonomousChoice(.perchOnWindow)
+
+        case .climbWindowToRooftop(let window, let side):
+            lastPeekSide = side
+            memory.recordWindowPerch(windowID: window.windowID, at: now)
+            memory.recordFired(.climbWindowToRooftop, cooldown: BrainTimingConstants.climbWindowToRooftopCooldown, at: now)
+            memory.recordAutonomousChoice(.climbWindowToRooftop)
+
         case .walkTo(let targetX):
+            updateWalkDirection(targetX: targetX, world: world)
             memory.recordAutonomousChoice(.walkTo, walkX: targetX)
+
         case .strollTo(let targetX):
+            updateWalkDirection(targetX: targetX, world: world)
             memory.recordAutonomousChoice(.strollTo, walkX: targetX)
+
         case .sprintTo(let targetX):
+            updateWalkDirection(targetX: targetX, world: world)
             memory.recordAutonomousChoice(.sprintTo, walkX: targetX)
-        case .rubberBounceHop(let targetX):
-            memory.recordAutonomousChoice(.rubberBounceHop, walkX: targetX)
+
+        case .acrobaticHop(let targetX):
+            updateWalkDirection(targetX: targetX, world: world)
+            memory.recordAutonomousChoice(.acrobaticHop, walkX: targetX)
+
         case .wallJumpBounce(let side):
             lastWallSide = side
-            memory.recordFired(.wallJumpBounce, cooldown: Constants.wallJumpBounceCooldown, at: now)
+            memory.recordFired(.wallJumpBounce, cooldown: BrainTimingConstants.wallJumpBounceCooldown, at: now)
             memory.recordAutonomousChoice(.wallJumpBounce)
+
         case .wallClimb(let side):
             lastWallSide = side
-            memory.recordFired(.wallClimb, cooldown: Constants.wallClimbCooldown, at: now)
+            memory.recordFired(.wallClimb, cooldown: BrainTimingConstants.wallClimbCooldown, at: now)
             memory.recordAutonomousChoice(.wallClimb)
+
         case .wallCling(let side):
             lastWallSide = side
-            memory.recordFired(.wallCling, cooldown: Constants.wallClingCooldown, at: now)
+            memory.recordFired(.wallCling, cooldown: BrainTimingConstants.wallClingCooldown, at: now)
             memory.recordAutonomousChoice(.wallCling)
+
         case .menuBarHangPlay:
-            memory.recordFired(.menuBarHangPlay, cooldown: Constants.menuBarHangPlayCooldown, at: now)
+            memory.recordFired(.menuBarHangPlay, cooldown: BrainTimingConstants.menuBarHangPlayCooldown, at: now)
             memory.recordAutonomousChoice(.menuBarHangPlay)
-        case .playfulStretch:
-            memory.recordFired(.playfulStretch, cooldown: Constants.playfulStretchCooldown, at: now)
-            memory.recordAutonomousChoice(.playfulStretch)
+
+        case .signatureFlourish:
+            memory.recordFired(.signatureFlourish, cooldown: BrainTimingConstants.signatureFlourishCooldown, at: now)
+            memory.recordAutonomousChoice(.signatureFlourish)
+
         case .peekFromNotch:
-            memory.recordFired(.peekFromNotch, cooldown: Constants.notchPeekCooldown, at: now)
+            memory.recordFired(.peekFromNotch, cooldown: BrainTimingConstants.notchPeekCooldown, at: now)
             memory.recordAutonomousChoice(.peekFromNotch)
+
         case .peekFromWindowEdge(let window, let side):
             lastPeekSide = side
             memory.recordWindowPerch(windowID: window.windowID, at: now)
-            memory.recordFired(.peekFromWindowEdge, cooldown: Constants.peekFromWindowEdgeCooldown, at: now)
+            memory.recordFired(.peekFromWindowEdge, cooldown: BrainTimingConstants.peekFromWindowEdgeCooldown, at: now)
             memory.recordAutonomousChoice(.peekFromWindowEdge)
+
         default:
-            memory.recordAutonomousChoice(category)
+            memory.recordAutonomousChoice(chosen.behaviorCategory)
         }
+    }
 
-        if !cameFromChain {
-            maybeEnqueueAdventureChain(after: chosen, world: world, now: now)
+    private func updateWalkDirection(targetX: CGFloat, world: WorldState) {
+        if let previousX = memory.lastWalkTargetX, targetX != previousX {
+            lastWalkDirection = targetX > previousX ? 1.0 : -1.0
+        } else {
+            lastWalkDirection = targetX >= world.screen.playableFrame.midX ? 1.0 : -1.0
         }
-
-        return chosen
     }
 
     private func popNextValidChainIntent(world: WorldState, now: Date) -> CompanionIntent? {
@@ -869,20 +1071,49 @@ public final class UtilityCompanionBrain: CompanionBrain {
 
     private func maybeEnqueueAdventureChain(
         after chosen: CompanionIntent,
+        wasConfusedStroll: Bool,
         world: WorldState,
         now: Date
     ) {
+        let isLowPowerChill = preferences.enableLowPowerChill && world.isLowPowerModeEnabled
+        guard !vitality.isAutoRecharging,
+              !isLowPowerChill,
+              !isUserHoveringNearby,
+              world.idleSeconds < 60.0 else {
+            return
+        }
+
+        // Character-agnostic comical wrong-way reverse stroll chain
+        let confusionBias = min(max(UtilityScorer.sanitizedBias(characterWeights.directionConfusionBias), 0.0), 1.0)
+        if !wasConfusedStroll && confusionBias > 0.0 {
+            switch chosen {
+            case .strollTo(let targetX), .sprintTo(let targetX), .walkTo(let targetX):
+                if UtilityScorer.randomDouble(in: 0.0...1.0, rng: &rng) < min(0.30, confusionBias * 0.25) {
+                    let dir = lastWalkDirection ?? (targetX >= world.screen.playableFrame.midX ? 1.0 : -1.0)
+                    let reverseX = UtilityScorer.pickConfusedReverseStrollX(
+                        in: world,
+                        lastWalkTargetX: targetX,
+                        lastDirection: dir,
+                        rng: &rng
+                    )
+                    pendingChain.append(.strollTo(x: reverseX))
+                    return
+                }
+            default:
+                break
+            }
+        }
+
         guard currentMood != .chill,
               currentMood != .curious,
-              !isUserHoveringNearby,
-              world.idleSeconds < 60.0,
               drives.focusRespect < 0.45 else {
             return
         }
-        let impulsiveness = min(max(sanitizedBias(characterWeights.impulsivenessBias), 0.7), 1.6)
-        let acrobatics = min(max(sanitizedBias(characterWeights.acrobaticsBias), 0.7), 1.6)
+
+        let impulsiveness = min(max(UtilityScorer.sanitizedBias(characterWeights.impulsivenessBias), 0.7), 1.6)
+        let acrobatics = min(max(UtilityScorer.sanitizedBias(characterWeights.acrobaticsBias), 0.7), 1.6)
         let chainChance = min(max(0.10 * impulsiveness * acrobatics, 0.05), 0.20)
-        guard randomDouble(in: 0.0...1.0) <= chainChance else {
+        guard UtilityScorer.randomDouble(in: 0.0...1.0, rng: &rng) <= chainChance else {
             return
         }
 
@@ -890,44 +1121,58 @@ public final class UtilityCompanionBrain: CompanionBrain {
         switch chosen {
         case .wallClimb(let side):
             if !memory.isOnCooldown(.peekFromWindowEdge, at: now),
-               let peekCandidate = pickPeekEdgeCandidate(in: world, at: now),
-               randomDouble(in: 0.0...1.0) < 0.25 {
+               let peekCandidate = UtilityScorer.pickPeekEdgeCandidate(
+                   in: world,
+                   memory: memory,
+                   lastPeekSide: lastPeekSide,
+                   at: now,
+                   rng: &rng
+               ),
+               UtilityScorer.randomDouble(in: 0.0...1.0, rng: &rng) < 0.25 {
                 pendingChain.append(.peekFromWindowEdge(peekCandidate.window, side: peekCandidate.side))
             } else if world.screen.isMenuBarVisible,
-               playable.width >= 260.0,
-               !memory.isOnCooldown(.menuBarHangPlay, at: now),
-               let sideHangX = pickClearMenuBarHangX(in: world.screen, near: side) {
+                      playable.width >= 260.0,
+                      !memory.isOnCooldown(.menuBarHangPlay, at: now),
+                      let sideHangX = UtilityScorer.pickClearMenuBarHangX(in: world.screen, near: side, rng: &rng) {
                 pendingChain.append(.menuBarHangPlay(x: sideHangX))
             } else if world.screen.notchRect != nil, !memory.isOnCooldown(.peekFromNotch, at: now) {
                 pendingChain.append(.peekFromNotch)
-            } else if let win = suitablePerchWindows(in: world).first {
+            } else if let win = UtilityScorer.suitablePerchWindows(in: world).first {
                 pendingChain.append(.perchOnWindow(win))
             } else if !memory.isOnCooldown(.peekFromWindowEdge, at: now),
-                      let peekCandidate = pickPeekEdgeCandidate(in: world, at: now) {
+                      let peekCandidate = UtilityScorer.pickPeekEdgeCandidate(
+                          in: world,
+                          memory: memory,
+                          lastPeekSide: lastPeekSide,
+                          at: now,
+                          rng: &rng
+                      ) {
                 pendingChain.append(.peekFromWindowEdge(peekCandidate.window, side: peekCandidate.side))
             }
-
-        case .wallJumpBounce:
-            break
 
         case .sprintTo(let x):
             guard playable.width >= 220.0 else { return }
             let side: ScreenSide = (x <= playable.midX) ? .left : .right
-            let canClimb = playable.height >= 240.0 && !memory.isOnCooldown(.wallClimb, at: now)
-            if canClimb {
+            if playable.height >= 240.0 && !memory.isOnCooldown(.wallClimb, at: now) {
                 pendingChain.append(.wallClimb(side: side))
             }
 
-        case .perchOnWindow(let winA):
-            let others = suitablePerchWindows(in: world).filter { $0.windowID != winA.windowID }
+        case .perchOnWindow(let winA), .climbWindowToRooftop(let winA, _):
+            let others = UtilityScorer.suitablePerchWindows(in: world).filter { $0.windowID != winA.windowID }
             let peekCandidate = !memory.isOnCooldown(.peekFromWindowEdge, at: now)
-                ? pickPeekEdgeCandidate(in: world, at: now)
+                ? UtilityScorer.pickPeekEdgeCandidate(
+                    in: world,
+                    memory: memory,
+                    lastPeekSide: lastPeekSide,
+                    at: now,
+                    rng: &rng
+                )
                 : nil
             if let winB = others.min(by: {
                 memory.windowRecencyPenalty(for: $0.windowID, at: now)
                     < memory.windowRecencyPenalty(for: $1.windowID, at: now)
             }) {
-                if let peek = peekCandidate, randomDouble(in: 0.0...1.0) < 0.35 {
+                if let peek = peekCandidate, UtilityScorer.randomDouble(in: 0.0...1.0, rng: &rng) < 0.35 {
                     pendingChain.append(.peekFromWindowEdge(peek.window, side: peek.side))
                 } else {
                     pendingChain.append(.perchOnWindow(winB))
@@ -942,13 +1187,29 @@ public final class UtilityCompanionBrain: CompanionBrain {
     }
 
     private func validateActiveDwell(_ intent: CompanionIntent, world: WorldState) -> CompanionIntent? {
+        let isLowPowerChill = preferences.enableLowPowerChill && world.isLowPowerModeEnabled
+        if (isLowPowerChill || vitality.isAutoRecharging)
+            && Self.athleticCategories.contains(intent.behaviorCategory) {
+            return nil
+        }
+
         switch intent {
         case .perchOnWindow(let trackedWindow):
-            let eligible = suitablePerchWindows(in: world)
+            let eligible = UtilityScorer.suitablePerchWindows(in: world)
             return eligible.first { $0.windowID == trackedWindow.windowID }.map { .perchOnWindow($0) }
 
+        case .climbWindowToRooftop(let trackedWindow, let side):
+            guard let live = UtilityScorer.suitableClimbToRooftopWindows(in: world)
+                .first(where: { $0.windowID == trackedWindow.windowID }) else {
+                return nil
+            }
+            let edgeVisible = (side == .left) ? live.isLeftEdgeVisible : live.isRightEdgeVisible
+            guard edgeVisible else { return nil }
+            return .climbWindowToRooftop(live, side: side)
+
         case .peekFromWindowEdge(let trackedWindow, let side):
-            guard let live = suitablePeekEdgeWindows(in: world).first(where: { $0.windowID == trackedWindow.windowID }) else {
+            guard let live = UtilityScorer.suitablePeekEdgeWindows(in: world)
+                .first(where: { $0.windowID == trackedWindow.windowID }) else {
                 return nil
             }
             let edgeVisible = (side == .left) ? live.isLeftEdgeVisible : live.isRightEdgeVisible
@@ -956,25 +1217,29 @@ public final class UtilityCompanionBrain: CompanionBrain {
             return .peekFromWindowEdge(live, side: side)
 
         case .peekFromNotch:
+            guard !isLowPowerChill && !vitality.isAutoRecharging else { return nil }
             return world.screen.notchRect != nil ? .peekFromNotch : nil
 
         case .walkTo(let x):
-            return .walkTo(x: clampWalkX(x, in: world))
+            return .walkTo(x: UtilityScorer.clampWalkX(x, in: world))
 
         case .strollTo(let x):
-            return .strollTo(x: clampWalkX(x, in: world))
+            return .strollTo(x: UtilityScorer.clampWalkX(x, in: world))
 
         case .sprintTo(let x):
-            return .sprintTo(x: clampWalkX(x, in: world))
+            return .sprintTo(x: UtilityScorer.clampWalkX(x, in: world))
 
-        case .rubberBounceHop(let targetX):
-            return .rubberBounceHop(targetX: clampWalkX(targetX, in: world))
+        case .acrobaticHop(let targetX):
+            return .acrobaticHop(targetX: UtilityScorer.clampWalkX(targetX, in: world))
 
         case .menuBarHangPlay(let x):
             guard world.screen.isMenuBarVisible else { return nil }
-            return .menuBarHangPlay(x: clampWalkX(x, inside: world.screen.playableFrame))
+            return .menuBarHangPlay(x: UtilityScorer.clampWalkX(x, inside: world.screen.playableFrame))
 
-        case .wallJumpBounce, .wallClimb, .wallCling, .playfulStretch:
+        case .selfRecharge:
+            return vitality.isAutoRecharging ? .selfRecharge : nil
+
+        case .wallJumpBounce, .wallClimb, .wallCling, .wallSlideDown, .signatureFlourish:
             return intent
 
         case .nap:
@@ -987,354 +1252,13 @@ public final class UtilityCompanionBrain: CompanionBrain {
         }
     }
 
-    private func selectNextAutonomousIntent(world: WorldState, now: Date) -> CompanionIntent {
-        let curiosityBias = sanitizedBias(characterWeights.curiosityBias)
-        let playfulnessBias = sanitizedBias(characterWeights.playfulnessBias)
-        let acrobaticsBias = sanitizedBias(characterWeights.acrobaticsBias)
-        let impulsivenessBias = sanitizedBias(characterWeights.impulsivenessBias)
-        let napBias = sanitizedBias(characterWeights.napBias)
-        let verticalBoost = min(0.10, Double(consecutiveFloorActions) * 0.03)
-        let isUserActivelyWorking = world.idleSeconds < 8.0
-
-        var candidates: [(intent: CompanionIntent, score: Double)] = []
-
-        // 1. Calm grounded/idle presence (scales smoothly with active work and character impulsiveness)
-        let idleRepetition = memory.repetitionPenalty(for: .idleSit) * 1.1
-            + (memory.recentAutonomousChoices.last == .idleSit ? 0.16 : 0.0)
-        let idleBase = 0.26 / min(max(impulsivenessBias, 0.75), 1.6)
-        let idleScore = idleBase
-            + (isUserActivelyWorking ? 0.06 : 0.0)
-            + (1.0 - drives.energy) * 0.18
-            + drives.focusRespect * 0.16
-            + drives.sleepiness * 0.14
-            - drives.playfulness * 0.10
-            + moodBias(for: .idleSit)
-            - idleRepetition
-        candidates.append((.idleSit, idleScore))
-
-        // 2 & 3. Calm stroll and occasional sprint across playableFrame (or secondary monitors)
-        let playable = world.screen.playableFrame
-        if playable.width >= 80.0 {
-            let strollX = pickTargetX(in: world)
-            let strollScore = 0.34
-                + (isUserActivelyWorking ? 0.05 : 0.0)
-                + drives.energy * 0.20
-                + drives.curiosity * 0.18 * curiosityBias
-                + drives.playfulness * 0.14 * playfulnessBias
-                - drives.sleepiness * 0.22
-                - drives.focusRespect * 0.14
-                + moodBias(for: .strollTo)
-                - memory.repetitionPenalty(for: .strollTo)
-            candidates.append((.strollTo(x: strollX), strollScore))
-
-            let sprintX = pickTargetX(in: world)
-            let sprintScore = 0.16
-                - (isUserActivelyWorking ? 0.07 : 0.0)
-                + drives.energy * 0.30
-                + drives.playfulness * 0.24 * playfulnessBias
-                + 0.06 * min(max(impulsivenessBias - 1.0, 0.0), 1.5)
-                - drives.sleepiness * 0.34
-                - drives.focusRespect * 0.28
-                + moodBias(for: .sprintTo)
-                - memory.repetitionPenalty(for: .sprintTo)
-            candidates.append((.sprintTo(x: sprintX), sprintScore))
-        }
-
-        // 4. Gentle bouncing hops across playableFrame (or secondary monitors)
-        if playable.width >= 140.0 {
-            let hopX = pickTargetX(in: world)
-            let hopScore = 0.16
-                - (isUserActivelyWorking ? 0.07 : 0.0)
-                + drives.energy * 0.26
-                + drives.playfulness * 0.22 * playfulnessBias
-                + 0.16 * min(acrobaticsBias, 2.0)
-                + 0.06 * min(max(impulsivenessBias - 1.0, 0.0), 1.5)
-                - drives.sleepiness * 0.32
-                - drives.focusRespect * 0.26
-                + moodBias(for: .rubberBounceHop)
-                - memory.repetitionPenalty(for: .rubberBounceHop)
-            candidates.append((.rubberBounceHop(targetX: hopX), hopScore))
-        }
-
-        // 5. Wall-jump bounce off screen edges
-        if playable.width >= 220.0 && !memory.isOnCooldown(.wallJumpBounce, at: now) {
-            let side = pickScreenSide()
-            let wallJumpScore = 0.14
-                - (isUserActivelyWorking ? 0.07 : 0.0)
-                + drives.energy * 0.24
-                + drives.playfulness * 0.18 * playfulnessBias
-                + 0.20 * min(acrobaticsBias, 2.0)
-                + 0.06 * min(max(impulsivenessBias - 1.0, 0.0), 1.5)
-                - drives.sleepiness * 0.32
-                - drives.focusRespect * 0.26
-                + moodBias(for: .wallJumpBounce)
-                + verticalBoost
-                - memory.repetitionPenalty(for: .wallJumpBounce)
-            candidates.append((.wallJumpBounce(side: side), wallJumpScore))
-        }
-
-        // 5b. Wall climb up screen edges
-        if playable.width >= 220.0 && playable.height >= 240.0
-            && !memory.isOnCooldown(.wallClimb, at: now) {
-            let side = pickScreenSide()
-            let wallClimbScore = 0.17
-                - (isUserActivelyWorking ? 0.07 : 0.0)
-                + drives.curiosity * 0.22 * curiosityBias
-                + 0.24 * min(acrobaticsBias, 2.0)
-                + drives.playfulness * 0.14 * playfulnessBias
-                + drives.energy * 0.14
-                - drives.sleepiness * 0.28
-                - drives.focusRespect * 0.24
-                + moodBias(for: .wallClimb)
-                + verticalBoost
-                - memory.repetitionPenalty(for: .wallClimb)
-            candidates.append((.wallClimb(side: side), wallClimbScore))
-        }
-
-        // 6. Wall cling & edge lookout
-        if playable.width >= 220.0 && playable.height >= 220.0
-            && !memory.isOnCooldown(.wallCling, at: now) {
-            let side = pickScreenSide()
-            let wallClingScore = 0.14
-                - (isUserActivelyWorking ? 0.07 : 0.0)
-                + drives.curiosity * 0.24 * curiosityBias
-                + 0.20 * min(acrobaticsBias, 2.0)
-                + drives.energy * 0.14
-                - drives.sleepiness * 0.28
-                - drives.focusRespect * 0.22
-                + moodBias(for: .wallCling)
-                + verticalBoost
-                - memory.repetitionPenalty(for: .wallCling)
-            candidates.append((.wallCling(side: side), wallClingScore))
-        }
-
-        // 7. Menu bar hang play clear of notch & right-side status icons
-        if world.screen.isMenuBarVisible && playable.width >= 260.0
-            && !memory.isOnCooldown(.menuBarHangPlay, at: now),
-           let hangX = pickClearMenuBarHangX(in: world.screen) {
-            let hangScore = 0.14
-                - (isUserActivelyWorking ? 0.07 : 0.0)
-                + 0.22 * min(acrobaticsBias, 2.0)
-                + drives.playfulness * 0.18 * playfulnessBias
-                + drives.curiosity * 0.16 * curiosityBias
-                + drives.energy * 0.12
-                - drives.sleepiness * 0.28
-                - drives.focusRespect * 0.24
-                + moodBias(for: .menuBarHangPlay)
-                + verticalBoost
-                - memory.repetitionPenalty(for: .menuBarHangPlay)
-            candidates.append((.menuBarHangPlay(x: hangX), hangScore))
-        }
-
-        // 8. In-place stunts: playfulStretch & playfulEmote
-        if !memory.isOnCooldown(.playfulStretch, at: now) {
-            let stretchScore = 0.22
-                + drives.playfulness * 0.22 * playfulnessBias
-                + 0.12 * min(acrobaticsBias, 2.0)
-                + drives.energy * 0.14
-                - drives.sleepiness * 0.22
-                - drives.focusRespect * 0.18
-                + moodBias(for: .playfulStretch)
-                - memory.repetitionPenalty(for: .playfulStretch)
-            candidates.append((.playfulStretch, stretchScore))
-        }
-
-        let emoteScore = 0.26
-            + drives.playfulness * 0.28 * playfulnessBias
-            + drives.energy * 0.16
-            + drives.curiosity * 0.10 * curiosityBias
-            - drives.sleepiness * 0.25
-            - drives.focusRespect * 0.20
-            + moodBias(for: .playfulEmote)
-            - memory.repetitionPenalty(for: .playfulEmote)
-        candidates.append((.playfulEmote, emoteScore))
-
-        // 9. Perch on best non-recently-visited eligible visible window rooftop
-        let eligibleWindows = suitablePerchWindows(in: world)
-        if let targetWindow = eligibleWindows.max(by: { lhs, rhs in
-            let lhsScore = (lhs.isFrontmost ? 0.04 : 0.0) - memory.windowRecencyPenalty(for: lhs.windowID, at: now)
-            let rhsScore = (rhs.isFrontmost ? 0.04 : 0.0) - memory.windowRecencyPenalty(for: rhs.windowID, at: now)
-            return lhsScore < rhsScore
-        }) {
-            let recencyPenalty = memory.windowRecencyPenalty(for: targetWindow.windowID, at: now)
-            let explorationBonus = recencyPenalty == 0.0 ? 0.06 : 0.0
-            let perchScore = 0.32
-                + (isUserActivelyWorking ? 0.04 : 0.0)
-                + (targetWindow.isFrontmost ? 0.04 : 0.0)
-                + explorationBonus
-                + drives.curiosity * 0.40 * curiosityBias
-                + drives.playfulness * 0.14 * playfulnessBias
-                + 0.08 * min(acrobaticsBias, 2.0)
-                + drives.energy * 0.12
-                - drives.sleepiness * 0.25
-                - drives.focusRespect * 0.16
-                + moodBias(for: .perchOnWindow)
-                + verticalBoost
-                - recencyPenalty
-                - memory.repetitionPenalty(for: .perchOnWindow)
-            candidates.append((.perchOnWindow(targetWindow), perchScore))
-        }
-
-        // 9b. Peek from a visible left/right edge of an eligible window
-        if !memory.isOnCooldown(.peekFromWindowEdge, at: now),
-           let peek = pickPeekEdgeCandidate(in: world, at: now) {
-            let peekScore = 0.22
-                + drives.curiosity * 0.30 * curiosityBias
-                + drives.playfulness * 0.16 * playfulnessBias
-                + 0.10 * min(acrobaticsBias, 2.0)
-                + verticalBoost
-                + moodBias(for: .peekFromWindowEdge)
-                - memory.repetitionPenalty(for: .peekFromWindowEdge)
-            candidates.append((.peekFromWindowEdge(peek.window, side: peek.side), peekScore))
-        }
-
-        // 10. Peek from display notch if present & off cooldown
-        if world.screen.notchRect != nil && !memory.isOnCooldown(.peekFromNotch, at: now) {
-            let notchScore = 0.26
-                + drives.curiosity * 0.38 * curiosityBias
-                + drives.playfulness * 0.28 * playfulnessBias
-                - drives.sleepiness * 0.28
-                + moodBias(for: .peekFromNotch)
-                + verticalBoost
-                - memory.repetitionPenalty(for: .peekFromNotch)
-            candidates.append((.peekFromNotch, notchScore))
-        }
-
-        // 11. Autonomous nap (HARD GUARD: only when user has been idle >= 120s; never while active even at 3 AM)
-        let isLateNight = world.currentHour >= 1 && world.currentHour < 5
-        let sleepThreshold = isLateNight ? 0.55 : 0.70
-        if world.idleSeconds >= 120.0 && drives.sleepiness >= sleepThreshold {
-            let nightBonus = isLateNight ? 0.16 : 0.0
-            let napScore = 0.35
-                + nightBonus
-                + max(0.0, drives.sleepiness - 0.50) * 0.90 * napBias
-                + (1.0 - drives.energy) * 0.25
-                - memory.repetitionPenalty(for: .nap) * 0.5
-            candidates.append((.nap, napScore))
-        }
-
-        return sampleSoftmax(from: candidates, temperature: Constants.softmaxTemperature)
-    }
-
-    private func sampleSoftmax(
-        from candidates: [(intent: CompanionIntent, score: Double)],
-        temperature: Double
-    ) -> CompanionIntent {
-        guard !candidates.isEmpty else { return .idleSit }
-        guard candidates.count > 1 else { return candidates[0].intent }
-
-        let safeTemp = max(0.01, temperature)
-        let maxScore = candidates.map(\.score).max() ?? 0.0
-        var weights: [Double] = []
-        weights.reserveCapacity(candidates.count)
-        var totalWeight = 0.0
-
-        for candidate in candidates {
-            let scaled = (candidate.score - maxScore) / safeTemp
-            let weight = exp(max(-40.0, min(40.0, scaled)))
-            weights.append(weight)
-            totalWeight += weight
-        }
-
-        guard totalWeight > 0.0, totalWeight.isFinite else {
-            return candidates[0].intent
-        }
-
-        let threshold = randomDouble(in: 0.0...totalWeight)
-        var cumulative = 0.0
-        for (index, weight) in weights.enumerated() {
-            cumulative += weight
-            if threshold <= cumulative {
-                return candidates[index].intent
-            }
-        }
-        return candidates[candidates.count - 1].intent
-    }
-
-    private func playableFrame(forWindow window: WindowInfo, in world: WorldState) -> CGRect {
-        let mid = CGPoint(x: window.appKitFrame.midX, y: window.appKitFrame.midY)
-        return world.allScreens.first { $0.frame.contains(mid) }?.playableFrame ?? world.screen.playableFrame
-    }
-
-    private func suitablePerchWindows(in world: WorldState) -> [WindowInfo] {
-        let eligible = world.windows.filter { window in
-            guard window.isTopEdgeVisible else { return false }
-            let frame = window.appKitFrame
-            guard frame.width >= 260.0, frame.height >= 140.0 else {
-                return false
-            }
-            let pf = playableFrame(forWindow: window, in: world)
-            guard frame.maxY <= pf.maxY - 44.0, frame.maxY >= pf.minY + 60.0 else {
-                return false
-            }
-            if let spanMin = window.visibleTopSpanMinX,
-               let spanMax = window.visibleTopSpanMaxX {
-                return (spanMax - spanMin) >= 100.0
-            } else {
-                let overlapWidth = min(frame.maxX, pf.maxX) - max(frame.minX, pf.minX)
-                return overlapWidth >= 140.0
-            }
-        }
-        let frontmost = eligible.filter { $0.isFrontmost }
-        let others = eligible.filter { !$0.isFrontmost }
-        return frontmost + others
-    }
-
-    private func suitablePeekEdgeWindows(in world: WorldState) -> [WindowInfo] {
-        let eligible = world.windows.filter { window in
-            guard window.isLeftEdgeVisible || window.isRightEdgeVisible else {
-                return false
-            }
-            let frame = window.appKitFrame
-            guard frame.width >= 260.0, frame.height >= 180.0 else {
-                return false
-            }
-            let pf = playableFrame(forWindow: window, in: world)
-            return frame.maxY >= pf.minY + 120.0
-        }
-        let frontmost = eligible.filter { $0.isFrontmost }
-        let others = eligible.filter { !$0.isFrontmost }
-        return frontmost + others
-    }
-
-    private func pickPeekEdgeCandidate(
-        in world: WorldState,
-        at now: Date
-    ) -> (window: WindowInfo, side: ScreenSide)? {
-        let eligible = suitablePeekEdgeWindows(in: world)
-        guard let targetWindow = eligible.min(by: { lhs, rhs in
-            memory.windowRecencyPenalty(for: lhs.windowID, at: now)
-                < memory.windowRecencyPenalty(for: rhs.windowID, at: now)
-        }) else {
-            return nil
-        }
-        guard let side = pickVisibleSide(for: targetWindow) else {
-            return nil
-        }
-        return (targetWindow, side)
-    }
-
-    private func pickVisibleSide(for window: WindowInfo) -> ScreenSide? {
-        switch (window.isLeftEdgeVisible, window.isRightEdgeVisible) {
-        case (true, true):
-            if let lastPeekSide {
-                return lastPeekSide == .left ? .right : .left
-            }
-            return (rng.next() & 1) == 0 ? .left : .right
-        case (true, false):
-            return .left
-        case (false, true):
-            return .right
-        case (false, false):
-            return nil
-        }
-    }
+    // MARK: - Internal Helpers
 
     private func refreshThrownTimeout(at now: Date) {
         guard isThrown else { return }
         if let startedAt = thrownStartedAt {
             let elapsed = now.timeIntervalSince(startedAt)
-            if elapsed < 0 || elapsed >= Constants.thrownSafetyTimeout {
+            if elapsed < 0 || elapsed >= BrainTimingConstants.thrownSafetyTimeout {
                 isThrown = false
                 thrownStartedAt = nil
             }
@@ -1352,310 +1276,55 @@ public final class UtilityCompanionBrain: CompanionBrain {
             let idx = Int(rng.next() % UInt64(otherMoods.count))
             currentMood = otherMoods[idx]
         }
-        moodExpiresAt = now.addingTimeInterval(randomDouble(in: Constants.moodCycleMin...Constants.moodCycleMax))
+        moodExpiresAt = now.addingTimeInterval(
+            UtilityScorer.randomDouble(
+                in: BrainTimingConstants.moodCycleMin...BrainTimingConstants.moodCycleMax,
+                rng: &rng
+            )
+        )
     }
 
-    private func moodBias(for category: BehaviorCategory) -> Double {
-        switch (currentMood, category) {
-        case (.energetic, .sprintTo): return 0.08
-        case (.energetic, .rubberBounceHop): return 0.08
-        case (.energetic, .wallJumpBounce): return 0.06
-        case (.energetic, .wallClimb): return 0.06
-        case (.energetic, .strollTo): return 0.06
-        case (.energetic, .perchOnWindow): return 0.04
-        case (.energetic, .peekFromWindowEdge): return 0.04
-        case (.energetic, .idleSit): return -0.02
-
-        case (.curious, .perchOnWindow): return 0.10
-        case (.curious, .peekFromWindowEdge): return 0.08
-        case (.curious, .peekFromNotch): return 0.08
-        case (.curious, .wallClimb): return 0.08
-        case (.curious, .wallCling): return 0.07
-        case (.curious, .menuBarHangPlay): return 0.04
-        case (.curious, .strollTo): return 0.06
-        case (.curious, .idleSit): return 0.04
-
-        case (.playful, .playfulEmote): return 0.10
-        case (.playful, .rubberBounceHop): return 0.08
-        case (.playful, .menuBarHangPlay): return 0.06
-        case (.playful, .playfulStretch): return 0.08
-        case (.playful, .peekFromWindowEdge): return 0.06
-        case (.playful, .sprintTo): return 0.04
-        case (.playful, .wallJumpBounce): return 0.05
-        case (.playful, .wallClimb): return 0.05
-        case (.playful, .peekFromNotch): return 0.04
-        case (.playful, .idleSit): return 0.0
-
-        case (.adventurous, .wallClimb): return 0.10
-        case (.adventurous, .wallJumpBounce): return 0.09
-        case (.adventurous, .menuBarHangPlay): return 0.09
-        case (.adventurous, .wallCling): return 0.08
-        case (.adventurous, .rubberBounceHop): return 0.08
-        case (.adventurous, .perchOnWindow): return 0.08
-        case (.adventurous, .peekFromWindowEdge): return 0.06
-        case (.adventurous, .peekFromNotch): return 0.06
-        case (.adventurous, .playfulStretch): return 0.04
-        case (.adventurous, .idleSit): return -0.02
-
-        case (.chill, .strollTo): return 0.12
-        case (.chill, .playfulStretch): return 0.08
-        case (.chill, .idleSit): return 0.10
-        case (.chill, .playfulEmote): return 0.04
-        case (.chill, .peekFromWindowEdge): return -0.04
-        case (.chill, .sprintTo): return -0.08
-        case (.chill, .wallJumpBounce): return -0.06
-        case (.chill, .wallClimb): return -0.06
-
-        default: return 0.0
+    private func recordHourlyActivityIfNeeded(world: WorldState, now: Date) {
+        guard world.idleSeconds < 60.0 else { return }
+        if let lastRecorded = lastHourlyBucketRecordedAt,
+           now >= lastRecorded,
+           now.timeIntervalSince(lastRecorded) < 60.0 {
+            return
         }
+        persistedState.recordActivity(hour: world.currentHour)
+        lastHourlyBucketRecordedAt = now
     }
 
-    private func pickScreenSide() -> ScreenSide {
-        if let lastWallSide {
-            return lastWallSide == .left ? .right : .left
+    private func syncPersistedState(now: Date) {
+        persistedState.stamina = vitality.stamina
+        persistedState.vitality = vitality.vitality
+        persistedState.lastSavedAt = now
+    }
+
+    /// Formats a local calendar day key (`YYYY-MM-DD`) without relying on mutable date formatters.
+    public static func localDateKey(for date: Date) -> String {
+        let components = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let year = components.year ?? 1970
+        let month = components.month ?? 1
+        let day = components.day ?? 1
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    private static func sanitizeCustomBubbleText(title: String?, message: String?) -> String? {
+        let selected = [message, title].lazy.compactMap { candidate -> String? in
+            guard let candidate else { return nil }
+            let singleLine = candidate
+                .components(separatedBy: .newlines)
+                .joined(separator: " ")
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return singleLine.isEmpty ? nil : singleLine
+        }.first
+        guard let text = selected else { return nil }
+        if text.count <= 44 {
+            return text
         }
-        return (rng.next() & 1) == 0 ? .left : .right
-    }
-
-    private func pickClearMenuBarHangX(
-        in screen: ScreenGeometry,
-        near preferredSide: ScreenSide? = nil
-    ) -> CGFloat? {
-        let playable = screen.playableFrame
-        let outerMinX = playable.minX + 56.0
-        let outerMaxX = playable.maxX - 56.0
-        guard outerMaxX >= outerMinX else { return nil }
-
-        let iconCeilingX = min(screen.batteryAnchorX, screen.wifiAnchorX) - 64.0
-        let clampedMaxX = min(outerMaxX, iconCeilingX)
-
-        var spans: [ClosedRange<CGFloat>] = []
-        if let notch = screen.notchRect {
-            let leftLimit = min(clampedMaxX, notch.minX - 56.0)
-            if leftLimit >= outerMinX {
-                spans.append(outerMinX...leftLimit)
-            }
-            let rightStart = max(outerMinX, notch.maxX + 56.0)
-            if clampedMaxX >= rightStart {
-                spans.append(rightStart...clampedMaxX)
-            }
-            if spans.isEmpty {
-                let fallbackLeftLimit = min(outerMaxX, notch.minX - 56.0)
-                if fallbackLeftLimit >= outerMinX {
-                    spans.append(outerMinX...fallbackLeftLimit)
-                }
-            }
-        } else if clampedMaxX >= outerMinX {
-            spans.append(outerMinX...clampedMaxX)
-        }
-
-        guard !spans.isEmpty else { return nil }
-        let chosenSpan: ClosedRange<CGFloat>
-        let samplingRange: ClosedRange<CGFloat>
-        switch preferredSide {
-        case .left:
-            chosenSpan = spans[0]
-            let upper = min(chosenSpan.upperBound, chosenSpan.lowerBound + 160.0)
-            samplingRange = chosenSpan.lowerBound...max(chosenSpan.lowerBound, upper)
-        case .right:
-            chosenSpan = spans[spans.count - 1]
-            let lower = max(chosenSpan.lowerBound, chosenSpan.upperBound - 160.0)
-            samplingRange = min(lower, chosenSpan.upperBound)...chosenSpan.upperBound
-        case nil:
-            if spans.count == 1 {
-                chosenSpan = spans[0]
-            } else {
-                let idx = Int(rng.next() % UInt64(spans.count))
-                chosenSpan = spans[idx]
-            }
-            samplingRange = chosenSpan
-        }
-        return CGFloat(randomDouble(in: Double(samplingRange.lowerBound)...Double(samplingRange.upperBound)))
-    }
-
-    private func pickTargetX(in world: WorldState) -> CGFloat {
-        if world.allScreens.count > 1 {
-            let usableScreens = world.allScreens.filter { $0.playableFrame.width >= 120.0 }
-            let secondaryScreens = usableScreens.filter { $0.frame != world.screen.frame }
-            if !secondaryScreens.isEmpty, randomDouble(in: 0.0...1.0) < 0.35 {
-                let idx = Int(rng.next() % UInt64(secondaryScreens.count))
-                return pickWalkTargetX(in: secondaryScreens[idx].playableFrame)
-            }
-        }
-        return pickWalkTargetX(in: world.screen.playableFrame)
-    }
-
-    private func clampWalkX(_ x: CGFloat, in world: WorldState) -> CGFloat {
-        let screens = world.allScreens.isEmpty ? [world.screen] : world.allScreens
-        let targetScreen: ScreenGeometry
-        if let containing = screens.first(where: { x >= $0.playableFrame.minX && x <= $0.playableFrame.maxX }) {
-            targetScreen = containing
-        } else {
-            targetScreen = screens.min(by: { lhs, rhs in
-                horizontalDistance(from: x, to: lhs.playableFrame)
-                    < horizontalDistance(from: x, to: rhs.playableFrame)
-            }) ?? world.screen
-        }
-        return clampWalkX(x, inside: targetScreen.playableFrame)
-    }
-
-    private func horizontalDistance(from x: CGFloat, to rect: CGRect) -> CGFloat {
-        if x < rect.minX { return rect.minX - x }
-        if x > rect.maxX { return x - rect.maxX }
-        return 0.0
-    }
-
-    private func pickWalkTargetX(in playableFrame: CGRect) -> CGFloat {
-        let padding = min(40.0, max(0.0, playableFrame.width * 0.1))
-        let minX = playableFrame.minX + padding
-        let maxX = playableFrame.maxX - padding
-        guard maxX > minX else {
-            return playableFrame.midX
-        }
-
-        var chosen = randomDouble(in: Double(minX)...Double(maxX))
-        if let lastX = memory.lastWalkTargetX {
-            var bestDistance = abs(CGFloat(chosen) - lastX)
-            for _ in 0..<3 {
-                let candidate = randomDouble(in: Double(minX)...Double(maxX))
-                let dist = abs(CGFloat(candidate) - lastX)
-                if dist > bestDistance {
-                    chosen = candidate
-                    bestDistance = dist
-                }
-            }
-        }
-        return clampWalkX(CGFloat(chosen), inside: playableFrame)
-    }
-
-    private func clampWalkX(_ x: CGFloat, inside playableFrame: CGRect) -> CGFloat {
-        let padding = min(40.0, max(0.0, playableFrame.width * 0.1))
-        let minX = playableFrame.minX + padding
-        let maxX = playableFrame.maxX - padding
-        guard maxX >= minX else {
-            return min(max(playableFrame.midX, playableFrame.minX), playableFrame.maxX)
-        }
-        return min(max(x, minX), maxX)
-    }
-
-    private func nextDwellDuration(for intent: CompanionIntent) -> TimeInterval {
-        let raw: Double
-        switch intent {
-        case .idleSit:
-            let impulsiveness = min(max(sanitizedBias(characterWeights.impulsivenessBias), 0.75), 1.6)
-            let scaled = randomDouble(in: 5.5...10.5) / impulsiveness
-            return min(max(scaled, 4.5), 12.5)
-        case .playfulEmote:
-            raw = randomDouble(in: 3.2...5.2)
-        case .playfulStretch:
-            return randomDouble(in: 2.8...4.2)
-        case .wallJumpBounce:
-            return randomDouble(in: 2.6...3.6)
-        case .wallClimb:
-            raw = randomDouble(in: 4.0...6.2)
-        case .wallCling:
-            return randomDouble(in: 4.0...6.0)
-        case .menuBarHangPlay:
-            return randomDouble(in: 4.2...6.2)
-        case .rubberBounceHop:
-            return randomDouble(in: 2.6...3.8)
-        case .strollTo:
-            raw = randomDouble(in: 5.0...9.0)
-        case .sprintTo:
-            raw = randomDouble(in: 2.2...3.8)
-        case .walkTo:
-            raw = randomDouble(in: 5.0...9.0)
-        case .perchOnWindow:
-            raw = randomDouble(in: 9.0...15.0)
-        case .peekFromWindowEdge:
-            return randomDouble(in: 3.8...5.8)
-        case .peekFromNotch:
-            raw = randomDouble(in: 4.0...6.5)
-        case .nap:
-            raw = randomDouble(in: 7.5...12.5)
-        default:
-            raw = randomDouble(in: 4.0...8.0)
-        }
-        return min(max(raw, 2.0), 16.0)
-    }
-
-    private func randomDouble(in range: ClosedRange<Double>) -> Double {
-        let unit = Double(rng.next() >> 11) / Double(1 << 53)
-        return range.lowerBound + unit * (range.upperBound - range.lowerBound)
-    }
-
-    private func sanitizedBias(_ value: Double) -> Double {
-        guard value.isFinite else { return 1.0 }
-        return min(max(value, 0.0), 4.0)
-    }
-
-    // MARK: - Constants
-
-    private enum Constants {
-        static let peekBackInDuration: TimeInterval = 1.5
-        static let clipboardCaughtDuration: TimeInterval = 2.0
-        static let doubleClickDuration: TimeInterval = 2.0
-        static let teaseCursorDuration: TimeInterval = 1.8
-        static let teaseCursorCooldown: TimeInterval = 4.5
-        static let dodgeCursorDuration: TimeInterval = 0.95
-        static let dodgeCursorCooldown: TimeInterval = 5.5
-
-        static let remoteClipboardDuration: TimeInterval = 2.6
-        static let photobombDuration: TimeInterval = 2.2
-        static let appCrashedDuration: TimeInterval = 2.8
-        static let wakeGreetingDuration: TimeInterval = 3.0
-        static let themeFlashDuration: TimeInterval = 2.2
-        static let cleanupDuration: TimeInterval = 2.5
-        static let downloadDuration: TimeInterval = 2.5
-        static let downloadCooldown: TimeInterval = 12.0
-        static let audioDeviceDuration: TimeInterval = 2.5
-        static let externalDeviceDuration: TimeInterval = 2.5
-        static let chargerConnectedDuration: TimeInterval = 2.5
-        static let fullEnergyDuration: TimeInterval = 45.0
-        static let milestoneDuration: TimeInterval = 3.2
-        static let wakeStartledDuration: TimeInterval = 1.8
-        static let shortEventDebounce: TimeInterval = 4.0
-
-        static let volumeLoudDuration: TimeInterval = 4.0
-        static let volumeLoudCooldown: TimeInterval = 45.0
-        static let volumeMutedDuration: TimeInterval = 2.5
-        static let capsLockDuration: TimeInterval = 3.2
-        static let capsLockCooldown: TimeInterval = 25.0
-        static let networkLostDuration: TimeInterval = 6.0
-        static let networkLostCooldown: TimeInterval = 60.0
-
-        static let suggestBreakDuration: TimeInterval = 4.0
-        static let suggestBreakCooldown: TimeInterval = 2700.0
-        static let sleepyNightDuration: TimeInterval = 3.2
-        static let sleepyNightCooldown: TimeInterval = 1200.0
-
-        static let notchPeekCooldown: TimeInterval = 34.0
-        static let peekFromWindowEdgeCooldown: TimeInterval = 32.0
-        static let wallJumpBounceCooldown: TimeInterval = 38.0
-        static let wallClimbCooldown: TimeInterval = 36.0
-        static let wallClingCooldown: TimeInterval = 32.0
-        static let menuBarHangPlayCooldown: TimeInterval = 42.0
-        static let playfulStretchCooldown: TimeInterval = 22.0
-        static let thrownSafetyTimeout: TimeInterval = 4.0
-        static let softmaxTemperature: Double = 0.32
-        static let moodCycleMin: TimeInterval = 30.0
-        static let moodCycleMax: TimeInterval = 75.0
-    }
-}
-
-/// Deterministic splitmix64 PRNG for reproducible jitter and autonomous variety.
-private struct SeededPRNG: RandomNumberGenerator {
-    private var state: UInt64
-
-    init(seed: UInt64) {
-        self.state = seed == 0 ? 0x9E3779B97F4A7C15 : seed
-    }
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E3779B97F4A7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-        return z ^ (z >> 31)
+        return String(text.prefix(44)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

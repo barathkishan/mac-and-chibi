@@ -221,6 +221,26 @@ private let sheetSpecs: [SheetSpec] = [
             QuadrantSpriteSpec(id: "somersault_joy", col: 1, row: 1, alignment: .center, targetHeight: 196),
         ]
     ),
+    SheetSpec(
+        name: "anim_climb_v2",
+        sourcePath: "\(sourceDir)/luffy_wall_climb_sheet_v3_1797505664424.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "climb_reach_left", col: 0, row: 0, alignment: .center, targetHeight: 218),
+            QuadrantSpriteSpec(id: "climb_pull_left", col: 1, row: 0, alignment: .center, targetHeight: 210),
+            QuadrantSpriteSpec(id: "climb_reach_right", col: 0, row: 1, alignment: .center, targetHeight: 214),
+            QuadrantSpriteSpec(id: "climb_pull_right", col: 1, row: 1, alignment: .center, targetHeight: 210),
+        ]
+    ),
+    SheetSpec(
+        name: "anim_movement_v2",
+        sourcePath: "\(sourceDir)/luffy_2x2_movement_sprites_1797505548463.jpg",
+        quadrants: [
+            QuadrantSpriteSpec(id: "wall_slide_down", col: 0, row: 0, alignment: .center, targetHeight: 210),
+            QuadrantSpriteSpec(id: "wall_ledge_vault", col: 1, row: 0, alignment: .bottom, targetHeight: 192),
+            QuadrantSpriteSpec(id: "wind_brace", col: 0, row: 1, alignment: .bottom, targetHeight: 220),
+            QuadrantSpriteSpec(id: "recover_breath", col: 1, row: 1, alignment: .bottom, targetHeight: 194),
+        ]
+    ),
 ]
 
 private let iconSourcePath = "\(sourceDir)/luffy_straw_hat_pixel_icon_1797370267535.jpg"

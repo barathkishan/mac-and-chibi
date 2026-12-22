@@ -5,15 +5,25 @@ import ApplicationServices
 import MacAndChibiCore
 
 /// Reads display geometry, MacBook notch bounds, menu bar anchors, on-screen windows,
-/// Spotlight/Raycast frames, and full-screen status (S9, S11, S21, S23).
+/// Spotlight/Raycast frames, rising auto-hide Dock bounds, full-screen status,
+/// and privacy-safe frontmost app context (S9, S11, S21, S23, S33, S36).
 @MainActor
-internal final class WindowSensor {
-    struct Snapshot: Sendable {
+public final class WindowSensor {
+    internal struct Snapshot: Sendable {
         let screen: ScreenGeometry
         let allScreens: [ScreenGeometry]
         let windows: [WindowInfo]
         let searchBarFrame: CGRect?
         let isFullScreenActive: Bool
+        let frontmostAppCategory: AppContextCategory
+        let frontmostBundleID: String?
+    }
+
+    private struct CachedScreenEntry {
+        let geometry: ScreenGeometry
+        let frame: CGRect
+        let visibleFrame: CGRect
+        let builtAt: Date
     }
 
     private struct Layer0WindowEntry {
@@ -25,6 +35,8 @@ internal final class WindowSensor {
         let name: String?
         let frame: CGRect
     }
+
+    private static let screenCacheTTL: TimeInterval = 12.0
 
     private static let excludedOwnerNames: Set<String> = [
         "Dock",
@@ -50,11 +62,108 @@ internal final class WindowSensor {
         "com.apple.systemuiserver"
     ]
 
+    private static let codingBundleIDs: Set<String> = [
+        "com.apple.dt.xcode",
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.vscodium",
+        "com.todesktop.230313mzl4w4u92",
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.warp-stable",
+        "dev.warp.warp-preview",
+        "dev.zed.zed",
+        "com.sublimetext.4",
+        "com.sublimetext.3",
+        "com.exafunction.windsurf",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm"
+    ]
+
+    private static let designBundleIDs: Set<String> = [
+        "com.figma.desktop",
+        "com.bohemiancoding.sketch3",
+        "org.blenderfoundation.blender",
+        "com.adobe.photoshop",
+        "com.adobe.illustrator",
+        "com.adobe.aftereffects",
+        "com.adobe.premierepro",
+        "com.adobe.indesign",
+        "com.adobe.xd",
+        "com.pixelmatorteam.pixelmator.x",
+        "com.seriflabs.affinitydesigner2",
+        "com.seriflabs.affinityphoto2"
+    ]
+
+    private static let communicationBundleIDs: Set<String> = [
+        "us.zoom.xos",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "com.apple.facetime",
+        "com.apple.mobilesms",
+        "com.apple.mail",
+        "ru.keepcoder.telegram",
+        "net.whatsapp.whatsapp",
+        "org.whispersystems.signal-desktop",
+        "com.readdle.smartemail-macos",
+        "com.superhuman.electron"
+    ]
+
+    private static let browserBundleIDs: Set<String> = [
+        "com.apple.safari",
+        "com.apple.safaritechnologypreview",
+        "com.google.chrome",
+        "com.google.chrome.canary",
+        "com.google.chrome.beta",
+        "com.brave.browser",
+        "com.brave.browser.beta",
+        "com.brave.browser.nightly",
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "org.mozilla.nightly",
+        "com.microsoft.edgemac",
+        "com.vivaldi.vivaldi",
+        "com.operasoftware.opera",
+        "app.zen-browser.zen",
+        "com.kagi.kagimacos"
+    ]
+
+    private static let mediaBundleIDs: Set<String> = [
+        "com.apple.music",
+        "com.spotify.client",
+        "com.apple.tv",
+        "org.videolan.vlc",
+        "com.colliderli.iina",
+        "com.apple.podcasts",
+        "com.apple.quicktimeplayerx",
+        "com.tidal.desktop"
+    ]
+
     private var cachedAXAnchors: [(screenFrame: CGRect, batteryX: CGFloat?, wifiX: CGFloat?, sampledAt: Date)] = []
+    private var cachedScreenGeometries: [UInt32: CachedScreenEntry] = [:]
 
-    init() {}
+    internal init() {}
 
-    func sample(now: Date = Date()) -> Snapshot {
+    internal func invalidateScreenCache() {
+        cachedScreenGeometries.removeAll()
+        cachedAXAnchors.removeAll()
+    }
+
+    internal func sample(
+        rawWindows: [RawWindowEntry],
+        appsByPID: [pid_t: AppMetadata],
+        now: Date = Date()
+    ) -> Snapshot {
+        let frontmostApp = NSWorkspace.shared.frontmostApplication
+        let frontmostBundleID = frontmostApp?.bundleIdentifier
+        let frontmostAppCategory = Self.classifyAppCategory(bundleID: frontmostBundleID)
+
         let primaryScreen = NSScreen.screens.first
         let activeScreen = NSScreen.main ?? primaryScreen
 
@@ -65,21 +174,16 @@ internal final class WindowSensor {
                 allScreens: [fallback],
                 windows: [],
                 searchBarFrame: nil,
-                isFullScreenActive: false
+                isFullScreenActive: false,
+                frontmostAppCategory: frontmostAppCategory,
+                frontmostBundleID: frontmostBundleID
             )
         }
 
         let primaryScreenHeight = primaryScreen?.frame.height ?? screen.frame.height
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let frontmostApp = NSWorkspace.shared.frontmostApplication
         let frontmostPID = frontmostApp?.processIdentifier
 
-        var appsByPID: [pid_t: NSRunningApplication] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            appsByPID[app.processIdentifier] = app
-        }
-
-        let overlayRawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         let sortedScreens = NSScreen.screens.sorted {
             if $0.frame.minX != $1.frame.minX {
                 return $0.frame.minX < $1.frame.minX
@@ -87,32 +191,40 @@ internal final class WindowSensor {
             return $0.frame.minY < $1.frame.minY
         }
 
+        var activeDisplayIDs: Set<UInt32> = []
+        activeDisplayIDs.reserveCapacity(sortedScreens.count)
+
         var screenPairs: [(nsScreen: NSScreen, geometry: ScreenGeometry)] = []
         screenPairs.reserveCapacity(sortedScreens.count)
+
         for nsScreen in sortedScreens {
-            let geometry = buildScreenGeometry(
+            let displayID = Self.displayID(for: nsScreen)
+            activeDisplayIDs.insert(displayID)
+
+            let geometry = resolveScreenGeometry(
                 for: nsScreen,
+                displayID: displayID,
                 primaryScreenHeight: primaryScreenHeight,
-                overlayRawList: overlayRawList,
+                rawWindows: rawWindows,
                 appsByPID: appsByPID,
                 now: now
             )
             screenPairs.append((nsScreen: nsScreen, geometry: geometry))
         }
 
+        cachedScreenGeometries = cachedScreenGeometries.filter { activeDisplayIDs.contains($0.key) }
+
         let allScreens = screenPairs.map(\.geometry)
         let screenGeometry = screenPairs.first(where: { $0.nsScreen === screen })?.geometry
             ?? screenPairs.first(where: { $0.nsScreen.frame == screen.frame })?.geometry
-            ?? buildScreenGeometry(
+            ?? resolveScreenGeometry(
                 for: screen,
+                displayID: Self.displayID(for: screen),
                 primaryScreenHeight: primaryScreenHeight,
-                overlayRawList: overlayRawList,
+                rawWindows: rawWindows,
                 appsByPID: appsByPID,
                 now: now
             )
-
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
 
         var windows: [WindowInfo] = []
         var layer0Entries: [Layer0WindowEntry] = []
@@ -120,33 +232,22 @@ internal final class WindowSensor {
         var searchBarFrame: CGRect?
         var assignedFrontmost = false
 
-        for info in rawList {
-            guard let pidNumber = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
-            let pid = pid_t(pidNumber.int32Value)
+        for entry in rawWindows {
+            let pid = entry.ownerPID
             if pid == ownPID { continue }
 
-            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
-            let bundleID = appsByPID[pid]?.bundleIdentifier
+            let ownerName = entry.ownerName
+            let appMeta = appsByPID[pid]
+            let bundleID = appMeta?.bundleID
 
             if Self.excludedOwnerNames.contains(ownerName) { continue }
             if let bundleID, Self.excludedBundleIDs.contains(bundleID) { continue }
 
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            if alpha <= 0.01 { continue }
+            if entry.alpha <= 0.01 { continue }
+            if !entry.isOnScreen { continue }
+            if entry.layer < 0 { continue }
 
-            if let isOnScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue, !isOnScreen {
-                continue
-            }
-
-            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
-            else {
-                continue
-            }
-
-            let appKitFrame = Self.quartzToAppKit(quartzBounds, primaryScreenHeight: primaryScreenHeight)
-            let windowName = info[kCGWindowName as String] as? String
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let appKitFrame = Self.quartzToAppKit(entry.quartzBounds, primaryScreenHeight: primaryScreenHeight)
 
             // S23: Spotlight or Raycast floating search bar (typically elevated layer).
             if searchBarFrame == nil,
@@ -158,13 +259,13 @@ internal final class WindowSensor {
                 searchBarFrame = appKitFrame
             }
 
-            guard layer == 0 else { continue }
+            guard entry.layer == 0 else { continue }
 
             // Skip Finder desktop backdrop window if it ever appears at layer 0.
             let isFinder = (bundleID == "com.apple.finder") || (ownerName == "Finder")
             let windowScreen = Self.screenContaining(rect: appKitFrame) ?? screen
             let windowScreenFrame = windowScreen.frame
-            if isFinder && Self.isFinderBackdrop(windowName: windowName, frame: appKitFrame, screenFrame: windowScreenFrame) {
+            if isFinder && Self.isFinderBackdrop(windowName: entry.windowName, frame: appKitFrame, screenFrame: windowScreenFrame) {
                 continue
             }
 
@@ -179,7 +280,6 @@ internal final class WindowSensor {
             layer0Entries.append(Layer0WindowEntry(pid: pid, frame: appKitFrame))
 
             // CGWindowListCopyWindowInfo is ordered front-to-back; mark only the topmost matching window.
-            let windowID = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
             let isFrontmost: Bool
             if !assignedFrontmost, let frontmostPID, pid == frontmostPID {
                 isFrontmost = true
@@ -214,10 +314,19 @@ internal final class WindowSensor {
                 occludingRects: occludingLayer0Rects
             )
 
+            let resolvedOwnerName: String
+            if !ownerName.isEmpty {
+                resolvedOwnerName = ownerName
+            } else if let appName = appMeta?.name, !appName.isEmpty {
+                resolvedOwnerName = appName
+            } else {
+                resolvedOwnerName = "App"
+            }
+
             windows.append(
                 WindowInfo(
-                    windowID: windowID,
-                    ownerName: ownerName.isEmpty ? (appsByPID[pid]?.localizedName ?? "App") : ownerName,
+                    windowID: entry.windowID,
+                    ownerName: resolvedOwnerName,
                     bundleID: bundleID,
                     appKitFrame: appKitFrame,
                     isFrontmost: isFrontmost,
@@ -241,7 +350,7 @@ internal final class WindowSensor {
             activeScreenMenuBarVisible: screenGeometry.isMenuBarVisible,
             activeScreenMenuBarHeight: screenGeometry.menuBarHeight,
             primaryScreenHeight: primaryScreenHeight,
-            overlayRawList: overlayRawList,
+            rawWindows: rawWindows,
             fallbackScreen: screen
         )
 
@@ -250,12 +359,14 @@ internal final class WindowSensor {
             allScreens: allScreens.isEmpty ? [screenGeometry] : allScreens,
             windows: windows,
             searchBarFrame: searchBarFrame,
-            isFullScreenActive: isFullScreenActive
+            isFullScreenActive: isFullScreenActive,
+            frontmostAppCategory: frontmostAppCategory,
+            frontmostBundleID: frontmostBundleID
         )
     }
 
     /// Single-window CoreGraphics bounds lookup for 30 Hz live perched-window tracking.
-    internal static func liveWindowFrame(for windowID: UInt32) -> CGRect? {
+    public static func liveWindowFrame(for windowID: UInt32) -> CGRect? {
         guard windowID != 0,
               let primaryScreenHeight = NSScreen.screens.first?.frame.height,
               let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]]
@@ -289,11 +400,112 @@ internal final class WindowSensor {
         return nil
     }
 
+    /// S36: Privacy-safe frontmost app classification strictly from bundle identifier.
+    public static func classifyAppCategory(bundleID: String?) -> AppContextCategory {
+        guard let raw = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return .general
+        }
+        let id = raw.lowercased()
+
+        if codingBundleIDs.contains(id)
+            || id.hasPrefix("com.jetbrains.")
+            || id.hasPrefix("com.microsoft.vscode")
+            || id.hasPrefix("dev.warp.warp") {
+            return .coding
+        }
+
+        if designBundleIDs.contains(id)
+            || id.hasPrefix("com.figma.")
+            || id.hasPrefix("com.bohemiancoding.sketch")
+            || id.hasPrefix("com.adobe.photoshop")
+            || id.hasPrefix("com.adobe.illustrator") {
+            return .design
+        }
+
+        if communicationBundleIDs.contains(id)
+            || id.hasPrefix("com.microsoft.teams")
+            || id.hasPrefix("us.zoom.")
+            || id.hasPrefix("com.hnc.discord") {
+            return .communication
+        }
+
+        if browserBundleIDs.contains(id)
+            || id.hasPrefix("com.google.chrome")
+            || id.hasPrefix("com.brave.browser")
+            || id.hasPrefix("org.mozilla.firefox")
+            || id.hasPrefix("company.thebrowser.") {
+            return .browser
+        }
+
+        if mediaBundleIDs.contains(id)
+            || id.hasPrefix("org.videolan.vlc") {
+            return .media
+        }
+
+        return .general
+    }
+
+    // MARK: - Cached ScreenGeometry & Live Rising Dock (S33)
+
+    private func resolveScreenGeometry(
+        for screen: NSScreen,
+        displayID: UInt32,
+        primaryScreenHeight: CGFloat,
+        rawWindows: [RawWindowEntry],
+        appsByPID: [pid_t: AppMetadata],
+        now: Date
+    ) -> ScreenGeometry {
+        let frame = screen.frame
+        let visibleFrame = screen.visibleFrame
+
+        var geometry: ScreenGeometry
+        if let cached = cachedScreenGeometries[displayID],
+           cached.frame == frame,
+           cached.visibleFrame == visibleFrame,
+           now.timeIntervalSince(cached.builtAt) < Self.screenCacheTTL {
+            geometry = cached.geometry
+        } else {
+            geometry = buildScreenGeometry(
+                for: screen,
+                displayID: displayID,
+                primaryScreenHeight: primaryScreenHeight,
+                rawWindows: rawWindows,
+                appsByPID: appsByPID,
+                now: now
+            )
+            cachedScreenGeometries[displayID] = CachedScreenEntry(
+                geometry: geometry,
+                frame: frame,
+                visibleFrame: visibleFrame,
+                builtAt: now
+            )
+        }
+
+        // Always update cheap in-memory live signals from shared rawWindows.
+        geometry.isMenuBarVisible = Self.detectMenuBarVisible(
+            on: frame,
+            primaryScreenHeight: primaryScreenHeight,
+            rawWindows: rawWindows
+        )
+        geometry.risingDockFrame = geometry.dockAutohide
+            ? Self.detectRisingDockFrame(
+                on: frame,
+                dockOrientation: geometry.dockOrientation,
+                primaryScreenHeight: primaryScreenHeight,
+                rawWindows: rawWindows,
+                appsByPID: appsByPID
+            )
+            : nil
+
+        return geometry
+    }
+
     private func buildScreenGeometry(
         for screen: NSScreen,
+        displayID: UInt32,
         primaryScreenHeight: CGFloat,
-        overlayRawList: [[String: Any]],
-        appsByPID: [pid_t: NSRunningApplication],
+        rawWindows: [RawWindowEntry],
+        appsByPID: [pid_t: AppMetadata],
         now: Date
     ) -> ScreenGeometry {
         let frame = screen.frame
@@ -317,8 +529,17 @@ internal final class WindowSensor {
         let isMenuBarVisible = Self.detectMenuBarVisible(
             on: frame,
             primaryScreenHeight: primaryScreenHeight,
-            overlayRawList: overlayRawList
+            rawWindows: rawWindows
         )
+        let risingDockFrame: CGRect? = dockAutohide
+            ? Self.detectRisingDockFrame(
+                on: frame,
+                dockOrientation: dockOrientation,
+                primaryScreenHeight: primaryScreenHeight,
+                rawWindows: rawWindows,
+                appsByPID: appsByPID
+            )
+            : nil
 
         var notchRect: CGRect?
         if screen.safeAreaInsets.top > 0,
@@ -340,16 +561,18 @@ internal final class WindowSensor {
         let (batteryAnchorX, wifiAnchorX) = resolveMenuBarAnchors(
             for: frame,
             primaryScreenHeight: primaryScreenHeight,
-            overlayRawList: overlayRawList,
+            rawWindows: rawWindows,
             appsByPID: appsByPID,
             now: now
         )
 
         return ScreenGeometry(
+            displayID: displayID,
             frame: frame,
             visibleFrame: visibleFrame,
             playableFrame: playableFrame,
             notchRect: notchRect,
+            risingDockFrame: risingDockFrame,
             batteryAnchorX: batteryAnchorX,
             wifiAnchorX: wifiAnchorX,
             menuBarHeight: menuBarHeight,
@@ -357,6 +580,82 @@ internal final class WindowSensor {
             dockOrientation: dockOrientation,
             isMenuBarVisible: isMenuBarVisible
         )
+    }
+
+    private static func displayID(for screen: NSScreen) -> UInt32 {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        if let id = screen.deviceDescription[key] as? UInt32 {
+            return id
+        }
+        if let number = screen.deviceDescription[key] as? NSNumber {
+            return number.uint32Value
+        }
+        return 0
+    }
+
+    /// S33: Detects a visible rising auto-hide Dock window (>20pt tall) along bottom/left/right display edge.
+    private static func detectRisingDockFrame(
+        on screenFrame: CGRect,
+        dockOrientation: String,
+        primaryScreenHeight: CGFloat,
+        rawWindows: [RawWindowEntry],
+        appsByPID: [pid_t: AppMetadata]
+    ) -> CGRect? {
+        var bestMatch: CGRect?
+        var bestArea: CGFloat = 0
+
+        for entry in rawWindows {
+            guard entry.isOnScreen, entry.alpha > 0.01 else { continue }
+            // Dock bar sits at kCGDockWindowLevel (20); skip negative-layer wallpaper/desktop windows.
+            guard entry.layer > 0 && entry.layer <= 25 else { continue }
+
+            let isDockOwner = entry.ownerName == "Dock"
+                || appsByPID[entry.ownerPID]?.bundleID == "com.apple.dock"
+            guard isDockOwner else { continue }
+
+            let appKitFrame = quartzToAppKit(entry.quartzBounds, primaryScreenHeight: primaryScreenHeight)
+            // Exclude full-screen Mission Control / Launchpad overlays owned by Dock.
+            if appKitFrame.width >= screenFrame.width * 0.95 && appKitFrame.height >= screenFrame.height * 0.95 {
+                continue
+            }
+
+            let visible = screenFrame.intersection(appKitFrame)
+            guard !visible.isNull, !visible.isEmpty, visible.height > 20.0 else { continue }
+
+            let touchesBottom = visible.minY <= screenFrame.minY + 16.0
+                && visible.height <= screenFrame.height * 0.40
+                && visible.width >= 80.0
+            let touchesLeft = visible.minX <= screenFrame.minX + 16.0
+                && visible.width > 20.0
+                && visible.width <= screenFrame.width * 0.30
+                && visible.height >= 80.0
+            let touchesRight = visible.maxX >= screenFrame.maxX - 16.0
+                && visible.width > 20.0
+                && visible.width <= screenFrame.width * 0.30
+                && visible.height >= 80.0
+
+            let matchesOrientation: Bool
+            switch dockOrientation {
+            case "bottom":
+                matchesOrientation = touchesBottom
+            case "left":
+                matchesOrientation = touchesLeft
+            case "right":
+                matchesOrientation = touchesRight
+            default:
+                matchesOrientation = touchesBottom || touchesLeft || touchesRight
+            }
+
+            guard matchesOrientation else { continue }
+
+            let area = visible.area
+            if area > bestArea {
+                bestArea = area
+                bestMatch = visible
+            }
+        }
+
+        return bestMatch
     }
 
     private static func computePlayableFrame(
@@ -408,28 +707,15 @@ internal final class WindowSensor {
     private static func detectMenuBarVisible(
         on screenFrame: CGRect,
         primaryScreenHeight: CGFloat,
-        overlayRawList: [[String: Any]]
+        rawWindows: [RawWindowEntry]
     ) -> Bool {
-        for info in overlayRawList {
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-            guard layer == 24 else { continue }
+        for entry in rawWindows {
+            guard entry.layer == 24 else { continue }
+            guard entry.ownerName == "Window Server" || entry.ownerName == "WindowServer" else { continue }
+            guard entry.windowName == "Menubar" else { continue }
+            guard entry.alpha > 0.01 else { continue }
 
-            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
-            guard ownerName == "Window Server" || ownerName == "WindowServer" else { continue }
-
-            let windowName = info[kCGWindowName as String] as? String
-            guard windowName == "Menubar" else { continue }
-
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            guard alpha > 0.01 else { continue }
-
-            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
-            else {
-                continue
-            }
-
-            let appKitFrame = quartzToAppKit(quartzBounds, primaryScreenHeight: primaryScreenHeight)
+            let appKitFrame = quartzToAppKit(entry.quartzBounds, primaryScreenHeight: primaryScreenHeight)
             let intersection = screenFrame.intersection(appKitFrame)
             if !intersection.isNull && intersection.width >= screenFrame.width * 0.5 && intersection.height > 0 {
                 return true
@@ -441,18 +727,18 @@ internal final class WindowSensor {
     private func resolveMenuBarAnchors(
         for screenFrame: CGRect,
         primaryScreenHeight: CGFloat,
-        overlayRawList: [[String: Any]],
-        appsByPID: [pid_t: NSRunningApplication],
+        rawWindows: [RawWindowEntry],
+        appsByPID: [pid_t: AppMetadata],
         now: Date
     ) -> (CGFloat, CGFloat) {
         // Tier 1: Accessibility traversal (depth 3) when trusted.
-        var (batteryX, wifiX) = resolveAXMenuBarAnchors(for: screenFrame, now: now)
+        var (batteryX, wifiX) = resolveAXMenuBarAnchors(for: screenFrame, appsByPID: appsByPID, now: now)
 
         // Tier 2: Layer-25 ControlCenter / SystemUIServer status-item windows.
         let statusWindows = Self.collectLayer25StatusWindows(
             on: screenFrame,
             primaryScreenHeight: primaryScreenHeight,
-            overlayRawList: overlayRawList,
+            rawWindows: rawWindows,
             appsByPID: appsByPID
         )
 
@@ -481,7 +767,11 @@ internal final class WindowSensor {
         return (clampedBatteryX, clampedWifiX)
     }
 
-    private func resolveAXMenuBarAnchors(for screenFrame: CGRect, now: Date) -> (CGFloat?, CGFloat?) {
+    private func resolveAXMenuBarAnchors(
+        for screenFrame: CGRect,
+        appsByPID: [pid_t: AppMetadata],
+        now: Date
+    ) -> (CGFloat?, CGFloat?) {
         guard AXIsProcessTrusted() else {
             cachedAXAnchors.removeAll()
             return (nil, nil)
@@ -495,14 +785,14 @@ internal final class WindowSensor {
         var foundBatteryX: CGFloat?
         var foundWifiX: CGFloat?
 
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bundleID = app.bundleIdentifier,
+        for (pid, appMeta) in appsByPID {
+            guard let bundleID = appMeta.bundleID,
                   Self.menuBarStatusBundleIDs.contains(bundleID)
             else {
                 continue
             }
 
-            let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            let appElement = AXUIElementCreateApplication(pid)
             let extrasBar = Self.copyAXElementAttribute(appElement, attribute: kAXExtrasMenuBarAttribute)
                 ?? Self.copyAXElementAttribute(appElement, attribute: kAXMenuBarAttribute)
 
@@ -576,33 +866,21 @@ internal final class WindowSensor {
     private static func collectLayer25StatusWindows(
         on screenFrame: CGRect,
         primaryScreenHeight: CGFloat,
-        overlayRawList: [[String: Any]],
-        appsByPID: [pid_t: NSRunningApplication]
+        rawWindows: [RawWindowEntry],
+        appsByPID: [pid_t: AppMetadata]
     ) -> [MenuBarStatusWindow] {
         var results: [MenuBarStatusWindow] = []
 
-        for info in overlayRawList {
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-            guard layer == 25 else { continue }
+        for entry in rawWindows {
+            guard entry.layer == 25 else { continue }
 
-            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
-            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber).map { pid_t($0.int32Value) }
-            let bundleID = pid.flatMap { appsByPID[$0]?.bundleIdentifier }
-
-            let isMenuBarOwner = menuBarStatusOwners.contains(ownerName)
+            let bundleID = appsByPID[entry.ownerPID]?.bundleID
+            let isMenuBarOwner = menuBarStatusOwners.contains(entry.ownerName)
                 || (bundleID.map { menuBarStatusBundleIDs.contains($0) } ?? false)
             guard isMenuBarOwner else { continue }
+            guard entry.alpha > 0.01 else { continue }
 
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            guard alpha > 0.01 else { continue }
-
-            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let quartzBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
-            else {
-                continue
-            }
-
-            let appKitFrame = quartzToAppKit(quartzBounds, primaryScreenHeight: primaryScreenHeight)
+            let appKitFrame = quartzToAppKit(entry.quartzBounds, primaryScreenHeight: primaryScreenHeight)
             guard appKitFrame.maxY >= screenFrame.maxY - 46,
                   appKitFrame.width >= 16,
                   appKitFrame.width <= 120,
@@ -612,8 +890,7 @@ internal final class WindowSensor {
                 continue
             }
 
-            let windowName = info[kCGWindowName as String] as? String
-            results.append(MenuBarStatusWindow(name: windowName, frame: appKitFrame))
+            results.append(MenuBarStatusWindow(name: entry.windowName, frame: appKitFrame))
         }
 
         return results
@@ -705,7 +982,7 @@ internal final class WindowSensor {
         activeScreenMenuBarVisible: Bool,
         activeScreenMenuBarHeight: CGFloat,
         primaryScreenHeight: CGFloat,
-        overlayRawList: [[String: Any]],
+        rawWindows: [RawWindowEntry],
         fallbackScreen: NSScreen
     ) -> Bool {
         guard let frontmostApp else { return false }
@@ -751,7 +1028,7 @@ internal final class WindowSensor {
                 : Self.detectMenuBarVisible(
                     on: targetFrame,
                     primaryScreenHeight: primaryScreenHeight,
-                    overlayRawList: overlayRawList
+                    rawWindows: rawWindows
                 )
 
             var uniqueLayer0PIDs: Set<pid_t> = []
@@ -772,7 +1049,7 @@ internal final class WindowSensor {
 
     /// Computes the widest non-occluded horizontal span along a window's top edge,
     /// clipped to `playableFrame` and subtracting higher Z-order windows that overlap its titlebar strip.
-    static func computeVisibleTopSpan(
+    public static func computeVisibleTopSpan(
         for frame: CGRect,
         playableFrame: CGRect,
         occludingRects: [CGRect]
@@ -804,7 +1081,7 @@ internal final class WindowSensor {
 
     /// Checks whether a window's left or right vertical edge has enough unoccluded clearance
     /// within `playableFrame` for side-edge climbing or hanging.
-    internal static func computeEdgeVisible(
+    public static func computeEdgeVisible(
         edgeX: CGFloat,
         minY: CGFloat,
         maxY: CGFloat,

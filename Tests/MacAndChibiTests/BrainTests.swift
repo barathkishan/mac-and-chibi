@@ -33,12 +33,12 @@ final class BrainTests: XCTestCase {
             isMusicPlaying: true,
             idleSeconds: 600,
             searchBarFrame: CGRect(x: 400, y: 500, width: 600, height: 60),
-            recentEvents: [.userDragStarted, .contentDroppedToClipboard, .batteryReachedFull]
+            recentEvents: [.userDragStarted, .contentDroppedToClipboard(kind: .text), .batteryReachedFull]
         )
 
         XCTAssertEqual(brain.tick(world: world, now: t(0)), .stealthHide)
         XCTAssertNil(brain.notifyUserInteraction(.userDoubleClicked, world: world, now: t(0.5)))
-        XCTAssertNil(brain.notifyUserInteraction(.contentDroppedToClipboard, world: world, now: t(0.6)))
+        XCTAssertNil(brain.notifyUserInteraction(.contentDroppedToClipboard(kind: .text), world: world, now: t(0.6)))
     }
 
     func testFullScreenFleeAndPeekBackInTransition() {
@@ -128,9 +128,9 @@ final class BrainTests: XCTestCase {
             power: PowerState(percentage: 5, isPluggedIn: false, hasBattery: true),
             sustainedHighCPUSeconds: 20,
             searchBarFrame: searchRect,
-            recentEvents: [.appCrashed(appName: "Finder"), .contentDroppedToClipboard]
+            recentEvents: [.appCrashed(appName: "Finder"), .contentDroppedToClipboard(kind: .image)]
         )
-        XCTAssertEqual(brain.tick(world: tier1World, now: t(0)), .clipboardCaught)
+        XCTAssertEqual(brain.tick(world: tier1World, now: t(0)), .clipboardCaught(kind: .image))
 
         // After Tier 1 expires (~2.0s), Tier 2 event (still within 2.8s) surfaces over Tier 3
         let tier2Followup = WorldState(
@@ -183,11 +183,11 @@ final class BrainTests: XCTestCase {
 
         // Drop content onto companion -> clipboardCaught (~2.0s)
         XCTAssertEqual(
-            brain.notifyUserInteraction(.contentDroppedToClipboard, world: baseWorld, now: t(0)),
-            .clipboardCaught
+            brain.notifyUserInteraction(.contentDroppedToClipboard(kind: .file), world: baseWorld, now: t(0)),
+            .clipboardCaught(kind: .file)
         )
-        XCTAssertEqual(brain.tick(world: baseWorld, now: t(1.5)), .clipboardCaught)
-        XCTAssertNotEqual(brain.tick(world: baseWorld, now: t(2.1)), .clipboardCaught)
+        XCTAssertEqual(brain.tick(world: baseWorld, now: t(1.5)), .clipboardCaught(kind: .file))
+        XCTAssertNotEqual(brain.tick(world: baseWorld, now: t(2.1)), .clipboardCaught(kind: .file))
 
         // Double click -> doubleClickReact (~2.0s)
         XCTAssertEqual(
@@ -1078,8 +1078,8 @@ final class BrainTests: XCTestCase {
             .wallClimb,
             .wallCling,
             .menuBarHangPlay,
-            .rubberBounceHop,
-            .playfulStretch
+            .acrobaticHop,
+            .signatureFlourish
         ]
         for category in expectedV4 {
             XCTAssertTrue(observed.contains(category), "Expected autonomous v5 repertoire to include \(category); observed=\(observed)")
@@ -1177,7 +1177,7 @@ final class BrainTests: XCTestCase {
             case .peekFromWindowEdge(let win, _):
                 XCTAssertEqual(win.windowID, edgeWindow.windowID)
                 sawEdgePeek = true
-            case .walkTo(let x), .strollTo(let x), .sprintTo(let x), .rubberBounceHop(let x):
+            case .walkTo(let x), .strollTo(let x), .sprintTo(let x), .acrobaticHop(let x):
                 if x > primary.frame.maxX {
                     sawSecondaryScreenTarget = true
                 }

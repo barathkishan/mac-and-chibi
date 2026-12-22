@@ -13,9 +13,15 @@ public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case wallJumpBounce
     case wallClimb
     case wallCling
+    case wallSlideDown
+    case climbWindowToRooftop
     case menuBarHangPlay
-    case rubberBounceHop
-    case playfulStretch
+    case acrobaticHop
+    case signatureFlourish
+    case recoverBreath
+    case selfRecharge
+    case braceWind
+    case quietCallMode
     case thrown
     case perchOnWindow
     case nap
@@ -52,7 +58,13 @@ public enum BehaviorCategory: String, CaseIterable, Sendable, Hashable {
     case reactCapsLockYelling
     case teaseCursor
     case dodgeCursor
+    case processingDrop
     case clipboardCaught
+    case agentNotification
+    case remoteServerHighLoad
+    case remoteServerPaused
+    case lateNightStreakNoticed
+    case celebrateMarathonSurvived
     case doubleClickReact
     case dangling
 }
@@ -69,9 +81,15 @@ public extension CompanionIntent {
         case .wallJumpBounce: return .wallJumpBounce
         case .wallClimb: return .wallClimb
         case .wallCling: return .wallCling
+        case .wallSlideDown: return .wallSlideDown
+        case .climbWindowToRooftop: return .climbWindowToRooftop
         case .menuBarHangPlay: return .menuBarHangPlay
-        case .rubberBounceHop: return .rubberBounceHop
-        case .playfulStretch: return .playfulStretch
+        case .acrobaticHop: return .acrobaticHop
+        case .signatureFlourish: return .signatureFlourish
+        case .recoverBreath: return .recoverBreath
+        case .selfRecharge: return .selfRecharge
+        case .braceWind: return .braceWind
+        case .quietCallMode: return .quietCallMode
         case .thrown: return .thrown
         case .perchOnWindow: return .perchOnWindow
         case .nap: return .nap
@@ -108,7 +126,13 @@ public extension CompanionIntent {
         case .reactCapsLockYelling: return .reactCapsLockYelling
         case .teaseCursor: return .teaseCursor
         case .dodgeCursor: return .dodgeCursor
+        case .processingDrop: return .processingDrop
         case .clipboardCaught: return .clipboardCaught
+        case .agentNotification: return .agentNotification
+        case .remoteServerHighLoad: return .remoteServerHighLoad
+        case .remoteServerPaused: return .remoteServerPaused
+        case .lateNightStreakNoticed: return .lateNightStreakNoticed
+        case .celebrateMarathonSurvived: return .celebrateMarathonSurvived
         case .doubleClickReact: return .doubleClickReact
         case .dangling: return .dangling
         }
@@ -164,6 +188,8 @@ public struct CooldownMemory: Sendable, Equatable {
     public var networkLostOverride: TimedIntentOverride?
     public var suggestBreakOverride: TimedIntentOverride?
     public var sleepyNightOverride: TimedIntentOverride?
+    public var celebrateMarathonOverride: TimedIntentOverride?
+    public var lateNightStreakOverride: TimedIntentOverride?
 
     private let maxWindowHistoryCount = 6
     private let maxAutonomousHistoryCount = 8
@@ -182,6 +208,8 @@ public struct CooldownMemory: Sendable, Equatable {
         if let o = networkLostOverride, !o.isActive(at: now) { networkLostOverride = nil }
         if let o = suggestBreakOverride, !o.isActive(at: now) { suggestBreakOverride = nil }
         if let o = sleepyNightOverride, !o.isActive(at: now) { sleepyNightOverride = nil }
+        if let o = celebrateMarathonOverride, !o.isActive(at: now) { celebrateMarathonOverride = nil }
+        if let o = lateNightStreakOverride, !o.isActive(at: now) { lateNightStreakOverride = nil }
     }
 
     /// Records that a behavior fired at `now` with an optional anti-spam cooldown window.

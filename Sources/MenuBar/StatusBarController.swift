@@ -14,15 +14,16 @@ public struct CharacterSummary: Sendable, Equatable {
     }
 }
 
-/// Minimal Menu Bar control center (Straw Hat status item) exposing only:
-/// Size slider (48pt–128pt), Character submenu, Edit Bubble Wordings...,
-/// Reset Bubble Wordings, Pause / Hide toggle, Launch at Login, and Quit.
+/// Minimal Menu Bar control center exposing only:
+/// Size slider (48pt–128pt), Character submenu, Settings..., Edit Bubble Wordings...,
+/// Reset Bubble Wordings, Hide/Show Companion, Launch at Login, optional Accessibility, and Quit.
 @MainActor
 public final class StatusBarController: NSObject, NSMenuDelegate {
     // MARK: - Public Callbacks
 
     public var onSizeChanged: ((CGFloat) -> Void)?
     public var onCharacterSelected: ((String) -> Void)?
+    public var onOpenSettingsRequested: (() -> Void)?
     public var onEditBubblesRequested: (() -> Void)?
     public var onResetBubblesRequested: (() -> Void)?
     public var onToggleHidden: ((Bool) -> Void)?
@@ -35,6 +36,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     public private(set) var characters: [CharacterSummary]
     public private(set) var activeCharacterID: String
     public private(set) var isHidden: Bool
+
+    public var isLaunchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
 
     // MARK: - AppKit Menu Items
 
@@ -56,7 +61,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     public init(
         initialSize: CGFloat = 68,
         characters: [CharacterSummary] = [],
-        activeCharacterID: String = "luffy",
+        activeCharacterID: String = "",
         iconURL: URL? = nil,
         isHidden: Bool = false
     ) {
@@ -127,9 +132,26 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         toggleHideItem.title = hidden ? "Show Companion" : "Hide Companion"
     }
 
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        let currentlyEnabled = isLaunchAtLoginEnabled
+        if enabled != currentlyEnabled {
+            do {
+                if enabled {
+                    try SMAppService.mainApp.register()
+                } else {
+                    try SMAppService.mainApp.unregister()
+                }
+            } catch {
+                // Unbundled runs may fail SMAppService registration; fall back to reading live status.
+            }
+        }
+        let updated = isLaunchAtLoginEnabled
+        launchAtLoginItem.state = updated ? .on : .off
+        onLaunchAtLoginChanged?(updated)
+    }
+
     public func refreshLaunchAtLoginState() {
-        let enabled = SMAppService.mainApp.status == .enabled
-        launchAtLoginItem.state = enabled ? .on : .off
+        launchAtLoginItem.state = isLaunchAtLoginEnabled ? .on : .off
     }
 
     public func refreshAccessibilityState() {
@@ -187,7 +209,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(characterItem)
         rebuildCharacterSubmenu()
 
-        // 3. Edit Bubble Wordings...
+        // 3. Settings...
+        let settingsItem = NSMenuItem(
+            title: "Settings...",
+            action: #selector(handleOpenSettingsClicked),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        // 4. Edit Bubble Wordings...
         let editBubblesItem = NSMenuItem(
             title: "Edit Bubble Wordings...",
             action: #selector(handleEditBubblesClicked),
@@ -206,17 +239,17 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // 4. Pause / Hide toggle
+        // 5. Hide / Show Companion toggle
         toggleHideItem.target = self
         toggleHideItem.action = #selector(handleToggleHideClicked)
         menu.addItem(toggleHideItem)
 
-        // 5. Launch at Login
+        // 6. Launch at Login
         launchAtLoginItem.target = self
         launchAtLoginItem.action = #selector(handleLaunchAtLoginClicked)
         menu.addItem(launchAtLoginItem)
 
-        // 6. Optional Accessibility onboarding item (hidden automatically once trusted)
+        // 7. Optional Accessibility onboarding item (hidden automatically once trusted)
         menu.addItem(accessibilitySeparator)
         accessibilityItem.target = self
         accessibilityItem.action = #selector(handleEnableAccessibilityClicked)
@@ -224,7 +257,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // 7. Quit Mac & Chibi
+        // 8. Quit Mac & Chibi
         let quitItem = NSMenuItem(
             title: "Quit Mac & Chibi",
             action: #selector(handleQuitClicked),
@@ -315,6 +348,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onCharacterSelected?(selectedID)
     }
 
+    @objc private func handleOpenSettingsClicked() {
+        onOpenSettingsRequested?()
+    }
+
     @objc private func handleEditBubblesClicked() {
         onEditBubblesRequested?()
     }
@@ -330,19 +367,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func handleLaunchAtLoginClicked() {
-        let currentlyEnabled = SMAppService.mainApp.status == .enabled
-        do {
-            if currentlyEnabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            // Unbundled runs may fail SMAppService registration; fall back to reading live status.
-        }
-        let updated = SMAppService.mainApp.status == .enabled
-        launchAtLoginItem.state = updated ? .on : .off
-        onLaunchAtLoginChanged?(updated)
+        setLaunchAtLogin(!isLaunchAtLoginEnabled)
     }
 
     @objc private func handleEnableAccessibilityClicked() {

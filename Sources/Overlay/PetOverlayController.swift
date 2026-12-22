@@ -2,18 +2,23 @@ import AppKit
 import QuartzCore
 import MacAndChibiCore
 
-/// Coordinates PhysicsEngine, PetWindow, PetCanvasView, and EffectsOverlayWindow
-/// on a 60 FPS MainActor loop while remaining decoupled from Brain & CharacterKit.
+/// Coordinates PhysicsEngine, GPU PetWindow/PetCanvasView, and on-demand EffectsOverlayWindow.
+/// Uses display-synced CADisplayLink when animating and drops into an ultra-low-CPU
+/// Idle Sleep state (paused display link + hardware GPU breathing + 4Hz/1Hz coalesced watchdog)
+/// while calm or hidden. Completely decoupled from Brain, CharacterKit, and character traits.
 @MainActor
-public final class PetOverlayController {
+public final class PetOverlayController: NSObject {
     // MARK: - Public Properties & Callbacks
 
     public let physics: PhysicsEngine
     public var onUserEvent: ((MacEvent) -> Void)?
+    public var onDropPayloadReceived: ((DropPayload) -> Void)?
     public var onBeforePasteboardWrite: (() -> Void)?
     public var onThrowSettled: ((CGPoint) -> Void)?
     public var onCursorAttentionChanged: ((Bool) -> Void)?
+
     public private(set) var isHiddenByUser: Bool = false
+    public private(set) var isInIdleSleep: Bool = false
     public private(set) var currentTargetFPS: Int = 60
 
     // MARK: - Windows & Views
@@ -22,9 +27,12 @@ public final class PetOverlayController {
     private let petWindow: PetWindow
     private let effectsWindow: EffectsOverlayWindow
 
-    // MARK: - Runtime State
+    // MARK: - Scheduling & Runtime State
 
-    private var timer: Timer?
+    private var displayLink: CADisplayLink?
+    private var fallbackActiveTimer: Timer?
+    private var idleWatchdogTimer: Timer?
+    private var idleWatchdogInterval: TimeInterval = 0
     private var lastTickTimestamp: CFTimeInterval = 0
     private var animationElapsed: TimeInterval = 0
     private var isStarted: Bool = false
@@ -33,15 +41,21 @@ public final class PetOverlayController {
     private var tickFrameCounter: UInt64 = 0
 
     private var latestIntent: CompanionIntent = .idleSit
-    private var latestPresentation: IntentPresentation = IntentPresentation(primarySprite: .idle_sit)
+    private var latestPresentation: IntentPresentation = IntentPresentation(primaryPose: .idle_sit)
     private var latestBubbleText: String?
+    private var previewBubbleText: String?
+    private var previewBubbleExpiresAt: CFTimeInterval = 0
     private var latestWorld: WorldState
     private var latestPack: (any CharacterPack)?
+    private var latestVitality: VitalitySnapshot = VitalitySnapshot()
+    private var latestBubbleThemeMode: BubbleThemeMode = .auto
 
-    // Cached sprites per CharacterPack.id
-    private var spriteCache: [String: [CharacterSpriteID: NSImage]] = [:]
+    // Per-pack GPU caches (CGImage directly -> zero NSImage bridging per frame)
+    private var spriteCache: [String: [PoseID: CGImage]] = [:]
+    private var rendererCache: [String: (any CharacterEffectRenderer)?] = [:]
+    private var lastRenderedPose: PoseID?
 
-    // 60 FPS global cursor linger & fast-approach tracker
+    // Cursor linger & fast-approach tracker
     private var cursorLingerElapsed: TimeInterval = 0
     private var cursorLingerAnchor: CGPoint?
     private var hasFiredCursorLingerForVisit: Bool = false
@@ -75,6 +89,7 @@ public final class PetOverlayController {
         self.petWindow = PetWindow(contentView: self.petCanvasView, initialSize: clampedSize)
         self.effectsWindow = EffectsOverlayWindow(screenFrame: initialWorld.screen.frame)
 
+        super.init()
         wireCanvasCallbacks()
         wirePhysicsCallbacks()
     }
@@ -85,39 +100,31 @@ public final class PetOverlayController {
         guard !isStarted else { return }
         isStarted = true
         lastTickTimestamp = CACurrentMediaTime()
-        currentTargetFPS = 60
         calmStateElapsed = 0
         recentWakeImpulseRemaining = 0.65
         tickFrameCounter = 0
 
         if !isHiddenByUser {
-            showWindows()
+            petWindow.orderFrontRegardless()
         }
 
-        let newTimer = Timer(
-            timeInterval: 1.0 / Double(currentTargetFPS),
-            target: self,
-            selector: #selector(handleFrameTick),
-            userInfo: nil,
-            repeats: true
-        )
-        RunLoop.main.add(newTimer, forMode: .common)
-        timer = newTimer
+        enterActiveMode()
         renderCurrentFrame(dt: 0)
     }
 
     public func stop() {
         isStarted = false
-        timer?.invalidate()
-        timer = nil
-        currentTargetFPS = 60
+        tearDownScheduling()
+        isInIdleSleep = false
+        currentTargetFPS = 0
         calmStateElapsed = 0
         recentWakeImpulseRemaining = 0
         tickFrameCounter = 0
         resetGlobalCursorLinger()
+        petCanvasView.setIdleBreathingEnabled(false)
         petCanvasView.cancelHoverTracking()
         petWindow.orderOut(nil)
-        effectsWindow.orderOut(nil)
+        effectsWindow.forceOrderOut()
     }
 
     public func update(
@@ -125,23 +132,64 @@ public final class PetOverlayController {
         presentation: IntentPresentation,
         bubbleText: String?,
         world: WorldState,
-        pack: CharacterPack
+        pack: any CharacterPack,
+        vitality: VitalitySnapshot = VitalitySnapshot(),
+        preferences: CompanionPreferences? = nil
     ) {
+        let packChanged = latestPack?.id != pack.id
         let intentOrVisualChanged = latestIntent != intent
             || latestPresentation != presentation
             || latestBubbleText != bubbleText
-            || latestPack?.id != pack.id
+            || packChanged
             || latestWorld.screen != world.screen
+            || latestWorld.allScreens != world.allScreens
+
         if latestIntent != intent || latestPresentation != presentation {
             animationElapsed = 0
         }
+
         latestIntent = intent
         latestPresentation = presentation
         latestBubbleText = bubbleText
         latestWorld = world
         latestPack = pack
-        if intentOrVisualChanged && !isHiddenByUser && !physics.isHiddenOffscreen && intent != .stealthHide {
-            wakeToFullFPS()
+        latestVitality = vitality
+        if let preferences {
+            latestBubbleThemeMode = preferences.bubbleThemeMode
+            effectsWindow.setBubbleThemeMode(preferences.bubbleThemeMode)
+        }
+
+        if packChanged {
+            lastRenderedPose = nil
+        }
+
+        if intentOrVisualChanged && isStarted && !isHiddenByUser {
+            if intent == .stealthHide {
+                renderCurrentFrame(dt: 0)
+                enterIdleSleep(hidden: true)
+            } else {
+                wakeToActiveMode()
+            }
+        }
+    }
+
+    public func setBubbleThemeMode(_ mode: BubbleThemeMode) {
+        latestBubbleThemeMode = mode
+        effectsWindow.setBubbleThemeMode(mode)
+        if isStarted && !isHiddenByUser {
+            renderCurrentFrame(dt: 0)
+        }
+    }
+
+    /// Temporarily displays a sample comic bubble above the companion (used by Settings Preview).
+    public func showPreviewBubble(_ text: String, duration: TimeInterval = 3.2) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        previewBubbleText = trimmed
+        previewBubbleExpiresAt = CACurrentMediaTime() + max(1.2, duration)
+        if isStarted && !isHiddenByUser {
+            wakeToActiveMode()
+            renderCurrentFrame(dt: 0)
         }
     }
 
@@ -149,8 +197,8 @@ public final class PetOverlayController {
         let clamped = PhysicsEngine.clampSize(size)
         physics.characterSize = clamped
         petCanvasView.characterSize = clamped
-        wakeToFullFPS()
         if isStarted && !isHiddenByUser {
+            wakeToActiveMode()
             renderCurrentFrame(dt: 0)
         }
     }
@@ -161,6 +209,7 @@ public final class PetOverlayController {
 
         if hidden {
             resetGlobalCursorLinger()
+            petCanvasView.setIdleBreathingEnabled(false)
             petCanvasView.cancelHoverTracking()
             petWindow.setNotchOverlayMode(false)
             petWindow.updateLayout(
@@ -169,87 +218,183 @@ public final class PetOverlayController {
                 opacity: 0,
                 isHidden: true
             )
-            effectsWindow.update(
-                dt: 0,
-                screen: physics.activeScreenGeometry,
-                characterBottomCenter: physics.position,
-                characterSize: physics.characterSize,
-                rubberArmStart: nil,
-                rubberArmEnd: nil,
-                particle: .none,
-                bubbleText: nil,
-                isHidden: true,
-                impactBurstNonce: physics.impactBurstNonce,
-                impactBurstPoint: nil,
-                shadowSurfaceY: nil,
-                traversalStyle: latestPack?.traversalStyle ?? .rubberSlingshot
-            )
+            petWindow.updateShadow(relativeSurfaceY: 0, characterSize: physics.characterSize, visible: false)
             petWindow.orderOut(nil)
-            effectsWindow.orderOut(nil)
-            rescheduleTimerIfNeeded(targetFPS: computeDesiredFPS())
+            effectsWindow.forceOrderOut()
+            if isStarted {
+                enterIdleSleep(hidden: true)
+            }
         } else if isStarted {
-            showWindows()
+            petWindow.orderFrontRegardless()
             lastTickTimestamp = CACurrentMediaTime()
-            wakeToFullFPS()
+            wakeToActiveMode()
             renderCurrentFrame(dt: 0)
         }
     }
 
-    // MARK: - Private Loop & Rendering
+    // MARK: - Active / Idle Sleep Scheduling
+
+    private var activeBubbleText: String? {
+        if let preview = previewBubbleText {
+            if CACurrentMediaTime() <= previewBubbleExpiresAt {
+                return preview
+            }
+            previewBubbleText = nil
+        }
+        return latestBubbleText
+    }
 
     private var isHighActivityState: Bool {
         recentWakeImpulseRemaining > 0
-            || physics.isDragging
-            || physics.isThrown
-            || physics.isFalling
-            || physics.isMoving
-            || physics.isSlingshotting
-            || physics.isWallClimbing
-            || physics.isMenuBarPlayHanging
-            || physics.isWindowDragRiding
-            || physics.isRooftopPatrolling
-            || physics.isDodgingCursor
-            || physics.isWindowEdgePeeking
-            || physics.rubberArmStart != nil
-            || physics.impactBurstRemaining > 0
+            || !physics.isCalmForIdleSleep
             || cursorLingerElapsed > 0
             || petCanvasView.isDragHoveringContent
-            || abs(physics.rotationRadians) > 0.015
+            || effectsWindow.hasActiveVisuals
+            || activeBubbleText != nil
+            || latestPresentation.particle != .none
+            || latestPresentation.effectCue != .none
     }
 
-    private func computeDesiredFPS() -> Int {
-        if isHiddenByUser || physics.isHiddenOffscreen || latestIntent == .stealthHide {
-            return 4
+    private func wakeToActiveMode() {
+        recentWakeImpulseRemaining = 0.65
+        calmStateElapsed = 0
+        guard isStarted else { return }
+        if isInIdleSleep || (displayLink == nil && fallbackActiveTimer == nil) {
+            enterActiveMode()
         }
-        if isHighActivityState {
-            return 60
-        }
-        return calmStateElapsed >= 0.50 ? 15 : 60
     }
 
-    private func rescheduleTimerIfNeeded(targetFPS: Int) {
-        guard isStarted, targetFPS != currentTargetFPS else { return }
-        currentTargetFPS = targetFPS
-        timer?.invalidate()
-        let newTimer = Timer(
-            timeInterval: 1.0 / Double(targetFPS),
+    private func enterActiveMode() {
+        isInIdleSleep = false
+        currentTargetFPS = 60
+        idleWatchdogTimer?.invalidate()
+        idleWatchdogTimer = nil
+        idleWatchdogInterval = 0
+        petCanvasView.setIdleBreathingEnabled(false)
+        lastTickTimestamp = CACurrentMediaTime()
+
+        if let link = displayLink {
+            link.isPaused = false
+            return
+        }
+
+        if fallbackActiveTimer == nil {
+            let link = petWindow.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+    }
+
+    private func enterIdleSleep(hidden: Bool) {
+        isInIdleSleep = true
+        displayLink?.isPaused = true
+        fallbackActiveTimer?.invalidate()
+        fallbackActiveTimer = nil
+
+        let shouldBreathe = !hidden
+            && !isHiddenByUser
+            && !physics.isHiddenOffscreen
+            && latestIntent != .nap
+            && latestIntent != .stealthHide
+            && !physics.isNotchPeekActive
+            && !physics.isMenuBarPlayHanging
+            && !physics.isWallClinging
+        petCanvasView.setIdleBreathingEnabled(shouldBreathe)
+
+        let desiredInterval: TimeInterval = hidden ? 1.0 : 0.25
+        let desiredTolerance: TimeInterval = hidden ? 0.30 : 0.08
+        currentTargetFPS = hidden ? 1 : 4
+
+        guard idleWatchdogTimer == nil || abs(idleWatchdogInterval - desiredInterval) > 0.05 else {
+            return
+        }
+        idleWatchdogTimer?.invalidate()
+        idleWatchdogInterval = desiredInterval
+        let timer = Timer(
+            timeInterval: desiredInterval,
             target: self,
-            selector: #selector(handleFrameTick),
+            selector: #selector(handleIdleWatchdogTick),
             userInfo: nil,
             repeats: true
         )
-        RunLoop.main.add(newTimer, forMode: .common)
-        timer = newTimer
+        timer.tolerance = desiredTolerance
+        RunLoop.main.add(timer, forMode: .common)
+        idleWatchdogTimer = timer
     }
 
-    private func wakeToFullFPS() {
-        recentWakeImpulseRemaining = 0.65
-        calmStateElapsed = 0
-        rescheduleTimerIfNeeded(targetFPS: 60)
+    private func tearDownScheduling() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackActiveTimer?.invalidate()
+        fallbackActiveTimer = nil
+        idleWatchdogTimer?.invalidate()
+        idleWatchdogTimer = nil
+        idleWatchdogInterval = 0
     }
 
-    @objc private func handleFrameTick() {
+    // MARK: - Frame Ticks
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        stepFrame(now: CACurrentMediaTime())
+    }
+
+    @objc private func handleIdleWatchdogTick() {
         let now = CACurrentMediaTime()
+        let wallDT = min(max(now - lastTickTimestamp, 0), 1.0)
+        lastTickTimestamp = now
+
+        if isHiddenByUser || physics.isHiddenOffscreen || latestIntent == .stealthHide {
+            return
+        }
+
+        // Check if cursor entered attention zone or approached fast
+        let mouseLocation = NSEvent.mouseLocation
+        let companionCenter = CGPoint(x: physics.position.x, y: physics.position.y + physics.characterSize * 0.5)
+        let engageRadius = max(115, physics.characterSize * 1.65)
+        if hypot(mouseLocation.x - companionCenter.x, mouseLocation.y - companionCenter.y) <= engageRadius {
+            wakeToActiveMode()
+            stepFrame(now: now)
+            return
+        }
+
+        // Check perched window movement at low frequency (4Hz) while idle
+        if let perchID = physics.activePerchWindowID,
+           let liveFrame = WindowSensor.liveWindowFrame(for: perchID) {
+            if abs(liveFrame.maxY - physics.position.y) > 1.5
+                || physics.position.x < liveFrame.minX
+                || physics.position.x > liveFrame.maxX {
+                wakeToActiveMode()
+                stepFrame(now: now)
+                return
+            }
+        }
+
+        // Advance lightweight idle blink / multi-frame sprite cycle at 4Hz without waking full physics
+        animationElapsed += wallDT
+        if let pack = latestPack {
+            let poseContext = physics.makePoseContext(
+                intent: latestIntent,
+                presentation: latestPresentation,
+                animationElapsed: animationElapsed,
+                isDragHoveringContent: petCanvasView.isDragHoveringContent
+            )
+            let pose = pack.resolvePose(context: poseContext)
+            if pose != lastRenderedPose {
+                lastRenderedPose = pose
+                if let img = resolveCachedCGImage(for: pose, pack: pack) {
+                    petCanvasView.setSpriteContents(cgImage: img)
+                }
+            }
+        }
+
+        if previewBubbleText != nil && now > previewBubbleExpiresAt {
+            previewBubbleText = nil
+            renderCurrentFrame(dt: 0)
+        }
+    }
+
+    private func stepFrame(now: CFTimeInterval) {
         let wallDT = min(max(now - lastTickTimestamp, 0), 0.25)
         let dt = min(wallDT, 0.08)
         lastTickTimestamp = now
@@ -259,7 +404,7 @@ public final class PetOverlayController {
         }
 
         guard !isHiddenByUser else {
-            rescheduleTimerIfNeeded(targetFPS: computeDesiredFPS())
+            enterIdleSleep(hidden: true)
             return
         }
 
@@ -270,44 +415,76 @@ public final class PetOverlayController {
         updateGlobalCursorLinger(dt: dt, mouseLocation: mouseLocation, now: now)
 
         animationElapsed += dt
-        let traversalStyle = latestPack?.traversalStyle ?? .rubberSlingshot
+
+        // Only poll WindowSensor.liveWindowFrame when actually perched on a window:
+        // 30Hz while actively drag-riding, 10Hz while calmly perched, 0Hz otherwise.
         let livePerchFrame: CGRect?
-        if let perchID = physics.activePerchWindowID,
-           (tickFrameCounter % 2 == 0) || physics.isWindowDragRiding {
-            livePerchFrame = WindowSensor.liveWindowFrame(for: perchID)
+        if let perchID = physics.activePerchWindowID {
+            let strideDivisor: UInt64 = physics.isWindowDragRiding ? 2 : 6
+            livePerchFrame = (tickFrameCounter % strideDivisor == 0)
+                ? WindowSensor.liveWindowFrame(for: perchID)
+                : nil
         } else {
             livePerchFrame = nil
         }
+
+        let pack = latestPack
+        let motionProfile = pack?.motionProfile ?? MotionProfile()
+        let abilityProfile = pack?.abilityProfile ?? AbilityProfile()
+        let currentMetrics = pack?.metrics(for: lastRenderedPose ?? latestPresentation.primaryPose) ?? SpriteMetrics()
 
         physics.step(
             dt: dt,
             intent: latestIntent,
             presentation: latestPresentation,
             world: latestWorld,
-            traversalStyle: traversalStyle,
+            motionProfile: motionProfile,
+            abilityProfile: abilityProfile,
+            vitality: latestVitality,
+            poseMetrics: currentMetrics,
             liveMouseLocation: mouseLocation,
             livePerchedWindowFrame: livePerchFrame
         )
 
         renderCurrentFrame(dt: dt)
 
-        if isHighActivityState {
+        if physics.isHiddenOffscreen || latestIntent == .stealthHide {
             calmStateElapsed = 0
-        } else if !physics.isHiddenOffscreen && latestIntent != .stealthHide {
+            enterIdleSleep(hidden: true)
+        } else if isHighActivityState {
+            calmStateElapsed = 0
+        } else {
             calmStateElapsed += wallDT
+            if calmStateElapsed >= 0.50 {
+                enterIdleSleep(hidden: false)
+            }
         }
-        rescheduleTimerIfNeeded(targetFPS: computeDesiredFPS())
     }
+
+    // MARK: - Rendering
 
     private func renderCurrentFrame(dt: TimeInterval) {
         let hidden = isHiddenByUser || physics.isHiddenOffscreen || physics.opacity <= 0.01
+        let pack = latestPack
 
-        let spriteID = resolvedSpriteID()
-        if let pack = latestPack {
-            petCanvasView.image = cachedSprite(for: spriteID, pack: pack)
-                ?? cachedSprite(for: fallbackSpriteID(for: spriteID), pack: pack)
-                ?? cachedSprite(for: latestPresentation.primarySprite, pack: pack)
-                ?? cachedSprite(for: .idle_sit, pack: pack)
+        let pose: PoseID
+        let poseMetrics: SpriteMetrics
+        if let pack {
+            let poseContext = physics.makePoseContext(
+                intent: latestIntent,
+                presentation: latestPresentation,
+                animationElapsed: animationElapsed,
+                isDragHoveringContent: petCanvasView.isDragHoveringContent
+            )
+            pose = pack.resolvePose(context: poseContext)
+            poseMetrics = pack.metrics(for: pose)
+            lastRenderedPose = pose
+            if let cgImage = resolveCachedCGImage(for: pose, pack: pack) {
+                petCanvasView.setSpriteContents(cgImage: cgImage)
+            }
+        } else {
+            pose = latestPresentation.primaryPose
+            poseMetrics = SpriteMetrics()
         }
 
         let isDropHover = petCanvasView.isDragHoveringContent
@@ -332,15 +509,7 @@ public final class PetOverlayController {
         petCanvasView.scaleY = physics.scaleY
         petCanvasView.rotationRadians = physics.rotationRadians
         petCanvasView.verticalOffset = effectiveVerticalOffset
-        petCanvasView.isTopAnchored = (
-            spriteID == .hang_tired
-            || spriteID == .monkey_hang_0
-            || spriteID == .monkey_hang_1
-            || spriteID == .notch_head_0
-            || spriteID == .notch_head_1
-            || spriteID == .notch_head_2
-            || spriteID == .notch_head_3
-        )
+        petCanvasView.isTopAnchored = poseMetrics.isTopAnchored
 
         petWindow.setNotchOverlayMode(physics.isNotchPeekActive && !hidden)
         petWindow.updateLayout(
@@ -350,60 +519,45 @@ public final class PetOverlayController {
             isHidden: isHiddenByUser || physics.isHiddenOffscreen
         )
 
+        if let shadowY = physics.shadowSurfaceY, !hidden {
+            petWindow.updateShadow(
+                relativeSurfaceY: shadowY - physics.position.y,
+                characterSize: physics.characterSize,
+                visible: true
+            )
+        } else {
+            petWindow.updateShadow(
+                relativeSurfaceY: 0,
+                characterSize: physics.characterSize,
+                visible: false
+            )
+        }
+
         let activeParticle = resolvedParticle(hidden: hidden)
-        let visualBounds = Self.visualVerticalBounds(for: spriteID)
+        let renderer = pack.flatMap { cachedEffectRenderer(for: $0) }
+        let traversalStyle = pack?.abilityProfile.traversalStyle ?? .dashJump
 
         effectsWindow.update(
             dt: dt,
             screen: physics.activeScreenGeometry,
             characterBottomCenter: physics.position,
             characterSize: physics.characterSize,
-            rubberArmStart: physics.rubberArmStart,
-            rubberArmEnd: physics.rubberArmEnd,
+            effectState: physics.activeEffectState,
+            effectRenderer: renderer,
+            traversalStyle: traversalStyle,
             particle: activeParticle,
-            bubbleText: hidden ? nil : latestBubbleText,
+            effectCue: latestPresentation.effectCue,
+            bubbleText: hidden ? nil : activeBubbleText,
+            bubbleThemeMode: latestBubbleThemeMode,
             isHidden: hidden,
-            triggersIncomingParcelArc: latestPresentation.triggersIncomingParcelArc,
             intentElapsed: physics.intentElapsed,
             isDragHoveringContent: petCanvasView.isDragHoveringContent,
-            visualTopRatio: visualBounds.topRatio,
-            visualBottomRatio: visualBounds.bottomRatio,
+            visualTopRatio: poseMetrics.visualTopRatio,
+            visualBottomRatio: poseMetrics.visualBottomRatio,
             impactBurstNonce: physics.impactBurstNonce,
             impactBurstPoint: physics.impactBurstPoint,
-            shadowSurfaceY: physics.shadowSurfaceY,
-            traversalStyle: latestPack?.traversalStyle ?? .rubberSlingshot
+            petWindowNumber: petWindow.windowNumber
         )
-    }
-
-    private static func visualVerticalBounds(for spriteID: CharacterSpriteID) -> (bottomRatio: CGFloat, topRatio: CGFloat) {
-        switch spriteID {
-        case .idle_sit, .full_belly, .gear2, .jump_crouch:
-            return (0.0, 0.69)
-        case .perch_sit, .catch_happy, .drop_ready:
-            return (0.0, 0.78)
-        case .nap, .peek_notch:
-            return (0.0, 0.59)
-        case .drag_dangle, .jump_up, .wall_bonk, .wall_cling, .phone_leap_catch, .search_hang_0, .search_hang_1:
-            return (0.11, 0.89)
-        case .rubber_stretch:
-            return (0.0, 0.90)
-        case .wall_climb_0, .wall_climb_1, .somersault_joy:
-            return (0.08, 0.90)
-        case .rubber_punch_air:
-            return (0.0, 0.92)
-        case .fall_straight:
-            return (0.07, 0.93)
-        case .air_tumble:
-            return (0.21, 0.79)
-        case .hang_tired, .monkey_hang_0, .monkey_hang_1:
-            return (0.11, 1.0)
-        case .notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3:
-            return (0.50, 1.0)
-        case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3:
-            return (0.14, 1.0)
-        default:
-            return (0.0, 0.86)
-        }
     }
 
     private func resolvedParticle(hidden: Bool) -> ParticleKind {
@@ -420,7 +574,10 @@ public final class PetOverlayController {
         if physics.isLandingDustBurst && latestPresentation.particle == .none {
             return .dustPuff
         }
-        if latestPresentation.particle == .dustPuff {
+        if latestPresentation.particle == .dustPuff && !physics.isBracingWind {
+            if case .wallSlideDown = latestIntent {
+                return .dustPuff
+            }
             return .none
         }
         if (physics.isThrown || physics.isFalling) && latestPresentation.particle == .impactBurst {
@@ -429,192 +586,47 @@ public final class PetOverlayController {
         return latestPresentation.particle
     }
 
-    private func resolvedSpriteID() -> CharacterSpriteID {
-        if physics.isDragging {
-            return .drag_dangle
-        }
-        if petCanvasView.isDragHoveringContent {
-            return .drop_ready
-        }
-        if physics.wallBonkRemaining > 0 {
-            return .wall_bonk
-        }
-        if physics.isThrown {
-            return .air_tumble
-        }
-        if physics.isDodgingCursor && physics.isFalling {
-            return .somersault_joy
-        }
-        if physics.isStraightFall && physics.isFalling {
-            return .fall_straight
-        }
-        if physics.isWallClinging {
-            return .wall_cling
-        }
-        if physics.isWallClimbing {
-            return Int(physics.climbDistance / 14) % 2 == 0 ? .wall_climb_0 : .wall_climb_1
-        }
-        if physics.isMenuBarPlayHanging {
-            let index = Int(animationElapsed / 0.36) % 2
-            return index == 0 ? .monkey_hang_0 : .monkey_hang_1
-        }
-        switch physics.notchPhase {
-        case .aimAndShoot:
-            return .jump_crouch
-        case .tensionPull:
-            return .gomu_grab
-        case .slingshotClimb:
-            return .jump_up
-        case .peekOut:
-            let notchFrames: [CharacterSpriteID] = [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3]
-            let interval = max(0.14, latestPresentation.frameInterval)
-            let index = Int(animationElapsed / interval) % notchFrames.count
-            return notchFrames[index]
-        case .none:
-            break
-        }
-        if physics.isRubberHopCrouching {
-            return .jump_crouch
-        }
-        if physics.isRubberHopAirborne {
-            return .jump_up
-        }
-        if physics.isCrouchingBeforeJump {
-            return .jump_crouch
-        }
-        if physics.isJumpingArc {
-            return .jump_up
-        }
-        if physics.isSlingshotting {
-            return .gomu_grab
-        }
-        if physics.isWindowEdgePeeking {
-            let frames = latestPresentation.frames
-            if frames.count > 1 && latestPresentation.frameInterval > 0 {
-                let interval = max(0.06, latestPresentation.frameInterval)
-                let rawIndex = Int(animationElapsed / interval)
-                let index = latestPresentation.loopAnimation
-                    ? (rawIndex % frames.count)
-                    : min(rawIndex, frames.count - 1)
-                return frames[index]
-            }
-            return frames.first ?? latestPresentation.primarySprite
-        }
-        if physics.isFalling && latestIntent != .remoteClipboardCaught {
-            return .drag_dangle
-        }
-        if physics.isCursorAttentionBraking && !physics.isMoving && !physics.isFalling {
-            return .idle_stand
-        }
-        if physics.isRooftopPatrolling {
-            let strollFrames: [CharacterSpriteID] = [.stroll_0, .stroll_1, .stroll_2, .stroll_3]
-            let index = max(0, Int(physics.strideDistance / 20)) % strollFrames.count
-            return strollFrames[index]
-        }
-        if physics.isFollowingCursor && physics.isMoving {
-            let strollFrames: [CharacterSpriteID] = [.stroll_0, .stroll_1, .stroll_2, .stroll_3]
-            let index = max(0, Int(physics.strideDistance / 20)) % strollFrames.count
-            return strollFrames[index]
-        }
+    // MARK: - Sprite & Renderer Caches
 
-        switch latestIntent {
-        case .remoteClipboardCaught:
-            if physics.intentElapsed < 0.38 {
-                return .phone_look_up
-            } else if physics.intentElapsed < 0.78 {
-                return .phone_leap_catch
-            } else {
-                return .phone_victory
-            }
-
-        case .teaseCursor:
-            return physics.intentElapsed < 0.18 ? .tease_windup : .gomu_grab
-
-        case .walkTo, .strollTo, .sprintTo:
-            if !physics.isMoving {
-                return .idle_stand
-            }
-
-        default:
-            break
+    private func resolveCachedCGImage(for pose: PoseID, pack: any CharacterPack) -> CGImage? {
+        if let direct = cachedCGImage(for: pose, pack: pack) {
+            return direct
         }
-
-        let frames = latestPresentation.frames
-        guard !frames.isEmpty else {
-            return latestPresentation.primarySprite
+        let fallback = pack.fallbackPose(for: pose)
+        if fallback != pose, let img = cachedCGImage(for: fallback, pack: pack) {
+            return img
         }
-
-        if latestPresentation.speedCoupledFrames {
-            let strideStep: CGFloat = frames.count >= 5 ? 22 : 26
-            let index = Int(physics.strideDistance / strideStep) % frames.count
-            return frames[index]
+        if let primary = cachedCGImage(for: latestPresentation.primaryPose, pack: pack) {
+            return primary
         }
-
-        if frames.count > 1 && latestPresentation.frameInterval > 0 {
-            let interval = max(0.06, latestPresentation.frameInterval)
-            let rawIndex = Int(animationElapsed / interval)
-            let index = latestPresentation.loopAnimation
-                ? (rawIndex % frames.count)
-                : min(rawIndex, frames.count - 1)
-            return frames[index]
-        }
-
-        return frames[0]
+        return cachedCGImage(for: .idle_sit, pack: pack)
     }
 
-    private func fallbackSpriteID(for spriteID: CharacterSpriteID) -> CharacterSpriteID {
-        switch spriteID {
-        case .wall_bonk:
-            return .shocked_loud
-        case .wall_cling:
-            return .drag_dangle
-        case .wall_climb_0, .wall_climb_1:
-            return .wall_cling
-        case .air_tumble, .fall_straight:
-            return .drag_dangle
-        case .drop_ready:
-            return .catch_happy
-        case .jump_crouch:
-            return .idle_sit
-        case .jump_up:
-            return .catch_happy
-        case .somersault_joy:
-            return .jump_up
-        case .phone_look_up:
-            return .peek_notch
-        case .phone_leap_catch, .phone_victory:
-            return .catch_happy
-        case .tease_windup, .rubber_stretch, .rubber_punch_air:
-            return .gomu_grab
-        case .idle_stand, .idle_blink, .idle_hat_adjust, .idle_shadow_punch:
-            return .idle_sit
-        case .notch_down_0, .notch_down_1, .notch_down_2, .notch_down_3,
-             .notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3:
-            return .peek_notch
-        case .search_hang_0, .search_hang_1, .monkey_hang_0, .monkey_hang_1:
-            return .hang_tired
-        case .run_0, .run_1, .run_2, .run_3, .run_4, .run_5,
-             .walk_a, .walk_b,
-             .stroll_0, .stroll_1, .stroll_2, .stroll_3:
-            return .walk_1
-        default:
-            return latestPresentation.primarySprite
-        }
-    }
-
-    private func cachedSprite(for spriteID: CharacterSpriteID, pack: CharacterPack) -> NSImage? {
-        if let cached = spriteCache[pack.id]?[spriteID] {
+    private func cachedCGImage(for pose: PoseID, pack: any CharacterPack) -> CGImage? {
+        if let cached = spriteCache[pack.id]?[pose] {
             return cached
         }
-        guard let url = pack.spriteURL(for: spriteID),
-              let image = NSImage(contentsOf: url) else {
+        guard let url = pack.spriteURL(for: pose),
+              let image = NSImage(contentsOf: url),
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
         var packCache = spriteCache[pack.id] ?? [:]
-        packCache[spriteID] = image
+        packCache[pose] = cgImage
         spriteCache[pack.id] = packCache
-        return image
+        return cgImage
     }
+
+    private func cachedEffectRenderer(for pack: any CharacterPack) -> (any CharacterEffectRenderer)? {
+        if let existing = rendererCache[pack.id] {
+            return existing
+        }
+        let created = pack.makeEffectRenderer()
+        rendererCache[pack.id] = created
+        return created
+    }
+
+    // MARK: - Cursor Attention & Fast-Approach Dodge
 
     private func setCursorAttentionReported(_ active: Bool) {
         guard lastReportedCursorAttention != active else { return }
@@ -648,6 +660,8 @@ public final class PetOverlayController {
             || latestWorld.isDeepWorkTyping
             || latestWorld.isFullScreenActive
             || latestWorld.isScreenSharingActive
+            || latestWorld.isFocusModeActive
+            || latestWorld.isCameraOrMicActive
             || isTeasingCursor
 
         guard !isHardResetRequired else {
@@ -659,8 +673,7 @@ public final class PetOverlayController {
         if let prevPt = prevMouseSamplePoint, prevMouseSampleTime > 0 {
             let sampleDT = now - prevMouseSampleTime
             if sampleDT >= 0.008 && sampleDT <= 0.15 {
-                let moveDist = hypot(mouseLocation.x - prevPt.x, mouseLocation.y - prevPt.y)
-                cursorSpeed = moveDist / CGFloat(sampleDT)
+                cursorSpeed = hypot(mouseLocation.x - prevPt.x, mouseLocation.y - prevPt.y) / CGFloat(sampleDT)
             }
         }
         prevMouseSamplePoint = mouseLocation
@@ -673,11 +686,11 @@ public final class PetOverlayController {
             return
         }
 
-        let luffyCenter = CGPoint(
+        let companionCenter = CGPoint(
             x: physics.position.x,
             y: physics.position.y + physics.characterSize * 0.5
         )
-        let dist = hypot(mouseLocation.x - luffyCenter.x, mouseLocation.y - luffyCenter.y)
+        let dist = hypot(mouseLocation.x - companionCenter.x, mouseLocation.y - companionCenter.y)
         let dodgeRadius = max(58, physics.characterSize * 0.85)
 
         let isDodgingIntent: Bool
@@ -689,8 +702,8 @@ public final class PetOverlayController {
         let isAirborne = physics.isThrown
             || physics.isFalling
             || physics.isJumpingArc
-            || physics.isRubberHopAirborne
-            || physics.isSlingshotting
+            || physics.isHopAirborne
+            || physics.isUsingTraversalAbility
             || physics.isWallClimbing
             || physics.isMenuBarPlayHanging
 
@@ -702,7 +715,7 @@ public final class PetOverlayController {
             physics.isCursorAttentionBraking = false
             physics.cursorAttentionTargetX = nil
             setCursorAttentionReported(false)
-            wakeToFullFPS()
+            wakeToActiveMode()
             onUserEvent?(.userCursorApproachedFast)
             return
         }
@@ -764,16 +777,12 @@ public final class PetOverlayController {
         }
     }
 
-    private func showWindows() {
-        petWindow.orderFrontRegardless()
-        effectsWindow.orderFrontRegardless()
-        effectsWindow.order(.above, relativeTo: petWindow.windowNumber)
-    }
+    // MARK: - Wiring
 
     private func wireCanvasCallbacks() {
         petCanvasView.onDoubleClicked = { [weak self] in
             guard let self else { return }
-            self.wakeToFullFPS()
+            self.wakeToActiveMode()
             self.onUserEvent?(.userDoubleClicked)
         }
         petCanvasView.onHoverLingered = { [weak self] in
@@ -782,11 +791,12 @@ public final class PetOverlayController {
             self.physics.isCursorAttentionBraking = false
             self.physics.cursorAttentionTargetX = nil
             self.setCursorAttentionReported(false)
+            self.wakeToActiveMode()
             self.onUserEvent?(.userHoverLingered)
         }
         petCanvasView.onDragStarted = { [weak self] in
             guard let self else { return }
-            self.wakeToFullFPS()
+            self.wakeToActiveMode()
             self.physics.beginDrag(at: self.physics.position)
             self.onUserEvent?(.userDragStarted)
             self.renderCurrentFrame(dt: 0)
@@ -794,47 +804,54 @@ public final class PetOverlayController {
         petCanvasView.onDragMoved = { [weak self] newBottomCenter in
             guard let self else { return }
             self.physics.dragTo(newBottomCenter)
-            let traversalStyle = self.latestPack?.traversalStyle ?? .rubberSlingshot
-            self.physics.step(
-                dt: 1.0 / 60.0,
-                intent: self.latestIntent,
-                presentation: self.latestPresentation,
-                world: self.latestWorld,
-                traversalStyle: traversalStyle,
-                liveMouseLocation: NSEvent.mouseLocation
-            )
+            self.stepPhysicsImmediate()
             self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onDragEnded = { [weak self] finalBottomCenter, releaseVelocity in
             guard let self else { return }
+            self.wakeToActiveMode()
             self.physics.endDrag(
                 at: finalBottomCenter,
                 releaseVelocity: releaseVelocity,
                 world: self.latestWorld
             )
             self.onUserEvent?(.userDragEnded(position: finalBottomCenter))
-            let traversalStyle = self.latestPack?.traversalStyle ?? .rubberSlingshot
-            self.physics.step(
-                dt: 1.0 / 60.0,
-                intent: self.latestIntent,
-                presentation: self.latestPresentation,
-                world: self.latestWorld,
-                traversalStyle: traversalStyle,
-                liveMouseLocation: NSEvent.mouseLocation
-            )
+            self.stepPhysicsImmediate()
             self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onDragHoverChanged = { [weak self] _ in
             guard let self else { return }
-            self.wakeToFullFPS()
+            self.wakeToActiveMode()
             self.renderCurrentFrame(dt: 0)
         }
         petCanvasView.onBeforePasteboardWrite = { [weak self] in
             self?.onBeforePasteboardWrite?()
         }
-        petCanvasView.onContentDroppedToClipboard = { [weak self] in
-            self?.onUserEvent?(.contentDroppedToClipboard)
+        petCanvasView.onContentDroppedToClipboard = { [weak self] kind in
+            guard let self else { return }
+            self.wakeToActiveMode()
+            self.onUserEvent?(.contentDroppedToClipboard(kind: kind))
         }
+        petCanvasView.onDropPayloadReceived = { [weak self] payload in
+            guard let self else { return }
+            self.wakeToActiveMode()
+            self.onDropPayloadReceived?(payload)
+        }
+    }
+
+    private func stepPhysicsImmediate() {
+        let pack = latestPack
+        physics.step(
+            dt: 1.0 / 60.0,
+            intent: latestIntent,
+            presentation: latestPresentation,
+            world: latestWorld,
+            motionProfile: pack?.motionProfile ?? MotionProfile(),
+            abilityProfile: pack?.abilityProfile ?? AbilityProfile(),
+            vitality: latestVitality,
+            poseMetrics: pack?.metrics(for: lastRenderedPose ?? latestPresentation.primaryPose) ?? SpriteMetrics(),
+            liveMouseLocation: NSEvent.mouseLocation
+        )
     }
 
     private func wirePhysicsCallbacks() {

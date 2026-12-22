@@ -283,6 +283,7 @@ internal final class ActivitySensor {
                 self?.pollPasteboard()
             }
         }
+        timer.tolerance = 0.25
         RunLoop.main.add(timer, forMode: .common)
         cleanupState.pasteboardTimer = timer
     }

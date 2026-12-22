@@ -1,14 +1,322 @@
 {
+  "formatVersion": 2,
   "id": "luffy",
   "displayName": "Monkey D. Luffy",
-  "traversalStyle": "rubberSlingshot",
+  "author": "Mac & Chibi",
+  "tagline": "Playful · Elastic Rubber",
+  "motionProfile": {
+    "squashElasticity": 1.0,
+    "springStiffness": 290,
+    "springDamping": 16,
+    "bounceRestitution": 0.48,
+    "speedMultiplier": 1.0,
+    "climbCadence": 0.42,
+    "gravityScale": 1.0,
+    "canWallBounce": true,
+    "canMenuBarHang": true
+  },
+  "abilityProfile": {
+    "traversalStyle": "elasticTether",
+    "cursorTeaseStyle": "tetherBoop",
+    "flourishStyle": "tetherStretch",
+    "cleanupBurstStyle": "tetherStrike",
+    "maxTetherReach": 220,
+    "usesTetherForHighAnchors": true
+  },
   "personalityWeights": {
     "energyDecayRate": 0.90,
     "curiosityBias": 1.05,
     "playfulnessBias": 1.05,
     "napBias": 1.00,
     "acrobaticsBias": 0.92,
-    "impulsivenessBias": 0.85
+    "impulsivenessBias": 0.85,
+    "directionConfusionBias": 0.0
   },
-  "menuBarIconName": "straw_hat"
+  "menuBarIconName": "straw_hat",
+  "spriteFileOverrides": {
+    "ability_active": "gomu_grab",
+    "ability_flourish": "rubber_stretch",
+    "ability_strike": "rubber_punch_air",
+    "ability_windup": "tease_windup",
+    "full_energy": "full_belly",
+    "hang_play_0": "monkey_hang_0",
+    "hang_play_1": "monkey_hang_1",
+    "high_load": "gear2",
+    "idle_quirk_a": "idle_hat_adjust",
+    "idle_quirk_b": "idle_shadow_punch",
+    "milestone_rare": "gear5_hype",
+    "notch_invert_0": "notch_down_0",
+    "notch_invert_1": "notch_down_1",
+    "notch_invert_2": "notch_down_2",
+    "notch_invert_3": "notch_down_3",
+    "notch_peek_0": "notch_head_0",
+    "notch_peek_1": "notch_head_1",
+    "notch_peek_2": "notch_head_2",
+    "notch_peek_3": "notch_head_3",
+    "overheated": "hot_fan",
+    "peek_anchor": "peek_notch"
+  },
+  "spriteMetrics": {
+    "ability_flourish": {
+      "leftInset": 0.039,
+      "rightInset": 0.039,
+      "topInset": 0.227,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.773,
+      "visualBottomRatio": 0.0
+    },
+    "climb_pull_left": {
+      "leftInset": 0.277,
+      "rightInset": 0.277,
+      "topInset": 0.090,
+      "bottomInset": 0.090,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.910,
+      "visualBottomRatio": 0.090
+    },
+    "climb_pull_right": {
+      "leftInset": 0.258,
+      "rightInset": 0.254,
+      "topInset": 0.090,
+      "bottomInset": 0.090,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.910,
+      "visualBottomRatio": 0.090
+    },
+    "climb_reach_left": {
+      "leftInset": 0.270,
+      "rightInset": 0.270,
+      "topInset": 0.074,
+      "bottomInset": 0.074,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.926,
+      "visualBottomRatio": 0.074
+    },
+    "climb_reach_right": {
+      "leftInset": 0.273,
+      "rightInset": 0.270,
+      "topInset": 0.082,
+      "bottomInset": 0.082,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.918,
+      "visualBottomRatio": 0.082
+    },
+    "hang_play_0": {
+      "leftInset": 0.258,
+      "rightInset": 0.254,
+      "topInset": 0.0,
+      "bottomInset": 0.125,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.125
+    },
+    "hang_play_1": {
+      "leftInset": 0.227,
+      "rightInset": 0.227,
+      "topInset": 0.0,
+      "bottomInset": 0.125,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.125
+    },
+    "hang_tired": {
+      "leftInset": 0.230,
+      "rightInset": 0.227,
+      "topInset": 0.0,
+      "bottomInset": 0.109,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.109
+    },
+    "idle_sit": {
+      "leftInset": 0.254,
+      "rightInset": 0.254,
+      "topInset": 0.312,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.688,
+      "visualBottomRatio": 0.0
+    },
+    "nap": {
+      "leftInset": 0.039,
+      "rightInset": 0.039,
+      "topInset": 0.453,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.547,
+      "visualBottomRatio": 0.0
+    },
+    "notch_invert_0": {
+      "leftInset": 0.258,
+      "rightInset": 0.254,
+      "topInset": 0.0,
+      "bottomInset": 0.141,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.141
+    },
+    "notch_invert_1": {
+      "leftInset": 0.258,
+      "rightInset": 0.254,
+      "topInset": 0.0,
+      "bottomInset": 0.141,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.141
+    },
+    "notch_invert_2": {
+      "leftInset": 0.258,
+      "rightInset": 0.254,
+      "topInset": 0.0,
+      "bottomInset": 0.141,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.141
+    },
+    "notch_invert_3": {
+      "leftInset": 0.238,
+      "rightInset": 0.234,
+      "topInset": 0.0,
+      "bottomInset": 0.141,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.141
+    },
+    "notch_peek_0": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.0,
+      "bottomInset": 0.508,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.508
+    },
+    "notch_peek_1": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.0,
+      "bottomInset": 0.508,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.508
+    },
+    "notch_peek_2": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.0,
+      "bottomInset": 0.508,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.508
+    },
+    "notch_peek_3": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.0,
+      "bottomInset": 0.508,
+      "isTopAnchored": true,
+      "visualTopRatio": 1.0,
+      "visualBottomRatio": 0.508
+    },
+    "peek_anchor": {
+      "leftInset": 0.145,
+      "rightInset": 0.145,
+      "topInset": 0.422,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.578,
+      "visualBottomRatio": 0.0
+    },
+    "perch_sit": {
+      "leftInset": 0.270,
+      "rightInset": 0.266,
+      "topInset": 0.227,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.773,
+      "visualBottomRatio": 0.0
+    },
+    "recover_breath": {
+      "leftInset": 0.266,
+      "rightInset": 0.266,
+      "topInset": 0.242,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.758,
+      "visualBottomRatio": 0.0
+    },
+    "search_hang_0": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.113,
+      "bottomInset": 0.113,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.887,
+      "visualBottomRatio": 0.113
+    },
+    "search_hang_1": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.113,
+      "bottomInset": 0.113,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.887,
+      "visualBottomRatio": 0.113
+    },
+    "wall_climb_0": {
+      "leftInset": 0.250,
+      "rightInset": 0.250,
+      "topInset": 0.090,
+      "bottomInset": 0.090,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.910,
+      "visualBottomRatio": 0.090
+    },
+    "wall_climb_1": {
+      "leftInset": 0.250,
+      "rightInset": 0.250,
+      "topInset": 0.090,
+      "bottomInset": 0.090,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.910,
+      "visualBottomRatio": 0.090
+    },
+    "wall_cling": {
+      "leftInset": 0.262,
+      "rightInset": 0.262,
+      "topInset": 0.102,
+      "bottomInset": 0.102,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.898,
+      "visualBottomRatio": 0.102
+    },
+    "wall_ledge_vault": {
+      "leftInset": 0.164,
+      "rightInset": 0.160,
+      "topInset": 0.250,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.750,
+      "visualBottomRatio": 0.0
+    },
+    "wall_slide_down": {
+      "leftInset": 0.176,
+      "rightInset": 0.172,
+      "topInset": 0.090,
+      "bottomInset": 0.090,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.910,
+      "visualBottomRatio": 0.090
+    },
+    "wind_brace": {
+      "leftInset": 0.211,
+      "rightInset": 0.211,
+      "topInset": 0.141,
+      "bottomInset": 0.0,
+      "isTopAnchored": false,
+      "visualTopRatio": 0.859,
+      "visualBottomRatio": 0.0
+    }
+  }
 }

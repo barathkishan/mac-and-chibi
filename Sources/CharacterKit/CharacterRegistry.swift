@@ -10,6 +10,7 @@ public final class CharacterRegistry: @unchecked Sendable {
     private let defaultsKey: String
     private var packs: [any CharacterPack]
     private var selectedPack: any CharacterPack
+    private var hasOnlyFallbackPack: Bool
     private var onActivePackChanged: (@Sendable (any CharacterPack) -> Void)?
 
     public var availablePacks: [any CharacterPack] {
@@ -30,16 +31,29 @@ public final class CharacterRegistry: @unchecked Sendable {
         activePack.id
     }
 
+    /// Default user-installed character packs folder at `~/Library/Application Support/MacAndChibi/CharacterPacks`.
+    public static func defaultUserPacksDirectoryURL(fileManager: FileManager = .default) -> URL {
+        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("MacAndChibi", isDirectory: true)
+            .appendingPathComponent("CharacterPacks", isDirectory: true)
+    }
+
     public init(
-        packs: [any CharacterPack] = [LuffyCharacterPack()],
+        packs: [any CharacterPack] = [],
         userDefaults: UserDefaults = .standard,
         defaultsKey: String = CharacterRegistry.activePackIDDefaultsKey,
         onActivePackChanged: (@Sendable (any CharacterPack) -> Void)? = nil
     ) {
-        let initialPacks = Self.deduplicated(packs.isEmpty ? [LuffyCharacterPack()] : packs)
+        let deduplicated = Self.deduplicated(packs)
+        let usingFallback = deduplicated.isEmpty
+        let initialPacks: [any CharacterPack] = usingFallback ? [FallbackEmptyCharacterPack()] : deduplicated
+
         self.userDefaults = userDefaults
         self.defaultsKey = defaultsKey
         self.packs = initialPacks
+        self.hasOnlyFallbackPack = usingFallback
         self.onActivePackChanged = onActivePackChanged
 
         if let savedID = userDefaults.string(forKey: defaultsKey),
@@ -63,7 +77,12 @@ public final class CharacterRegistry: @unchecked Sendable {
         let callback: (@Sendable (any CharacterPack) -> Void)?
 
         lock.lock()
-        if let index = packs.firstIndex(where: { $0.id == pack.id }) {
+        if hasOnlyFallbackPack {
+            packs = [pack]
+            selectedPack = pack
+            hasOnlyFallbackPack = false
+            changedPack = pack
+        } else if let index = packs.firstIndex(where: { $0.id == pack.id }) {
             packs[index] = pack
             if selectedPack.id == pack.id {
                 selectedPack = pack
@@ -82,6 +101,49 @@ public final class CharacterRegistry: @unchecked Sendable {
         if let changedPack {
             callback?(changedPack)
         }
+    }
+
+    /// Scans `directoryURL` (defaulting to `defaultUserPacksDirectoryURL`) for subdirectories and `*.chibipack`
+    /// folders containing a valid `manifest.json`, registers each as a `DynamicFolderCharacterPack`,
+    /// and returns the registered pack IDs in deterministic sorted order.
+    @discardableResult
+    public func loadExternalPacks(
+        from directoryURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> [String] {
+        let rootURL = (directoryURL ?? Self.defaultUserPacksDirectoryURL(fileManager: fileManager)).standardizedFileURL
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let sortedEntries = entries.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        var loadedIDs: [String] = []
+
+        for entry in sortedEntries {
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: entry.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                continue
+            }
+
+            let manifestURL = entry.appendingPathComponent("manifest.json", isDirectory: false)
+            guard fileManager.fileExists(atPath: manifestURL.path) else {
+                continue
+            }
+
+            guard let dynamicPack = try? DynamicFolderCharacterPack(directoryURL: entry, fileManager: fileManager) else {
+                continue
+            }
+
+            register(dynamicPack)
+            loadedIDs.append(dynamicPack.id)
+        }
+
+        return loadedIDs
     }
 
     /// Selects the registered `CharacterPack` matching `id` and persists the choice in `UserDefaults`.
@@ -113,7 +175,7 @@ public final class CharacterRegistry: @unchecked Sendable {
         return found
     }
 
-    /// Discovers valid character manifests inside a directory of `<id>/manifest.json` folders.
+    /// Discovers valid character manifests inside a directory of `<id>/manifest.json` or `*.chibipack/manifest.json` folders.
     public static func discoverManifests(
         in charactersRootURL: URL,
         fileManager: FileManager = .default
@@ -144,4 +206,24 @@ public final class CharacterRegistry: @unchecked Sendable {
         }
         return result
     }
+}
+
+/// Internal minimal placeholder used only if `CharacterRegistry` is instantiated with an empty pack list.
+private struct FallbackEmptyCharacterPack: CharacterPack {
+    let id = "default"
+    let displayName = "Companion"
+    let author = "System"
+    let tagline = "Placeholder Companion"
+    let motionProfile = MotionProfile()
+    let abilityProfile = AbilityProfile()
+    let personalityWeights = PersonalityWeights()
+    let menuBarIconName = "menubar"
+
+    func presentation(for intent: CompanionIntent) -> IntentPresentation {
+        IntentPresentation(primaryPose: .idle_sit)
+    }
+
+    func spriteURL(for pose: PoseID) -> URL? { nil }
+    func defaultBubblesURL() -> URL? { nil }
+    func menuBarIconURL() -> URL? { nil }
 }

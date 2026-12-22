@@ -1,12 +1,66 @@
 import Foundation
 import CoreGraphics
 
+/// High-level privacy-safe classification of the frontmost app (derived strictly from bundle ID).
+public enum AppContextCategory: String, Sendable, Codable, Equatable {
+    case coding
+    case design
+    case communication
+    case browser
+    case media
+    case general
+}
+
+/// Content kind inspected on Drop-to-Clipboard / Drop-to-Do without storing any history.
+public enum DropContentKind: String, Sendable, Codable, Equatable {
+    case image
+    case pdf
+    case audio
+    case url
+    case text
+    case file
+    case generic
+}
+
+/// Ephemeral payload captured when the user drags content onto the companion.
+/// Never persisted to disk or history — used immediately for local copy or remote Drop-to-Do.
+public struct DropPayload: Sendable, Equatable {
+    public var kind: DropContentKind
+    public var fileURL: URL?
+    public var imageData: Data?
+    public var urlString: String?
+    public var text: String?
+    public var filename: String?
+    /// True when the user held Option (⌥) during drop to bypass remote Drop-to-Do and force plain copy.
+    public var bypassRemoteActions: Bool
+
+    public init(
+        kind: DropContentKind,
+        fileURL: URL? = nil,
+        imageData: Data? = nil,
+        urlString: String? = nil,
+        text: String? = nil,
+        filename: String? = nil,
+        bypassRemoteActions: Bool = false
+    ) {
+        self.kind = kind
+        self.fileURL = fileURL
+        self.imageData = imageData
+        self.urlString = urlString
+        self.text = text
+        self.filename = filename
+        self.bypassRemoteActions = bypassRemoteActions
+    }
+}
+
 /// Screen and system anchor geometry in AppKit coordinates (bottom-left origin).
 public struct ScreenGeometry: Sendable, Equatable {
+    public var displayID: UInt32
     public var frame: CGRect
     public var visibleFrame: CGRect
     public var playableFrame: CGRect
     public var notchRect: CGRect?
+    public var risingDockFrame: CGRect?
     public var batteryAnchorX: CGFloat
     public var wifiAnchorX: CGFloat
     public var menuBarHeight: CGFloat
@@ -15,10 +69,12 @@ public struct ScreenGeometry: Sendable, Equatable {
     public var isMenuBarVisible: Bool
 
     public init(
+        displayID: UInt32 = 0,
         frame: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900),
         visibleFrame: CGRect = CGRect(x: 0, y: 70, width: 1440, height: 805),
         playableFrame: CGRect? = nil,
         notchRect: CGRect? = nil,
+        risingDockFrame: CGRect? = nil,
         batteryAnchorX: CGFloat = 1332,
         wifiAnchorX: CGFloat = 1298,
         menuBarHeight: CGFloat = 25,
@@ -26,10 +82,12 @@ public struct ScreenGeometry: Sendable, Equatable {
         dockOrientation: String = "bottom",
         isMenuBarVisible: Bool = true
     ) {
+        self.displayID = displayID
         self.frame = frame
         self.visibleFrame = visibleFrame
         self.playableFrame = playableFrame ?? visibleFrame
         self.notchRect = notchRect
+        self.risingDockFrame = risingDockFrame
         self.batteryAnchorX = batteryAnchorX
         self.wifiAnchorX = wifiAnchorX
         self.menuBarHeight = menuBarHeight
@@ -106,11 +164,43 @@ public struct PowerState: Sendable, Equatable {
     }
 }
 
+/// High-level semantic category of an ambient webhook notification (builds, scripts, agents).
+public enum WebhookNotificationKind: String, Sendable, Codable, Equatable {
+    case buildSuccess
+    case buildFailed
+    case agentDone
+    case agentWaiting
+}
+
+/// Live health & load telemetry polled from an optional paired remote worker machine.
+public struct RemoteServerState: Sendable, Equatable {
+    public var isReachable: Bool
+    public var gpuUtilizationPercent: Double
+    public var sustainedHighGPUSeconds: TimeInterval
+    public var isGamingMode: Bool
+    public var activeJobName: String?
+
+    public init(
+        isReachable: Bool = false,
+        gpuUtilizationPercent: Double = 0,
+        sustainedHighGPUSeconds: TimeInterval = 0,
+        isGamingMode: Bool = false,
+        activeJobName: String? = nil
+    ) {
+        self.isReachable = isReachable
+        self.gpuUtilizationPercent = gpuUtilizationPercent
+        self.sustainedHighGPUSeconds = sustainedHighGPUSeconds
+        self.isGamingMode = isGamingMode
+        self.activeJobName = activeJobName
+    }
+}
+
 /// Discrete macOS or user events observed between brain ticks.
 public enum MacEvent: Sendable, Equatable {
     case chargerConnected
     case batteryReachedFull
     case heavyTaskFinished(durationSeconds: TimeInterval)
+    case devBuildFinished(toolName: String, durationSeconds: TimeInterval)
     case bluetoothAudioConnected(name: String)
     case externalVolumeMounted(name: String)
     case newDownloadArrived(filename: String)
@@ -120,8 +210,13 @@ public enum MacEvent: Sendable, Equatable {
     case appCrashed(appName: String)
     case systemWokeUp(hour: Int)
     case screenshotTaken
+    case spaceChanged
     case userReturnedFromAFK
-    case contentDroppedToClipboard
+    case dropProcessingStarted(kind: DropContentKind)
+    case contentDroppedToClipboard(kind: DropContentKind)
+    case webhookEvent(kind: WebhookNotificationKind, title: String?, message: String?)
+    case remoteServerGamingModeChanged(isGaming: Bool)
+    case remoteServerJobFinished(jobName: String?, durationSeconds: TimeInterval)
     case userDoubleClicked
     case userHoverLingered
     case userCursorApproachedFast
@@ -141,9 +236,15 @@ public struct WorldState: Sendable, Equatable {
     public var thermal: ThermalLevel
     public var isFullScreenActive: Bool
     public var isScreenSharingActive: Bool
+    public var isCameraOrMicActive: Bool
+    public var isLowPowerModeEnabled: Bool
+    public var isFocusModeActive: Bool
     public var isDeepWorkTyping: Bool
     public var isWiFiConnected: Bool
     public var isMusicPlaying: Bool
+    public var isUniversalMediaPlaying: Bool
+    public var frontmostAppCategory: AppContextCategory
+    public var frontmostBundleID: String?
     public var idleSeconds: TimeInterval
     public var continuousActiveSeconds: TimeInterval
     public var currentHour: Int
@@ -156,6 +257,7 @@ public struct WorldState: Sendable, Equatable {
     public var searchBarFrame: CGRect?
     public var mouseLocation: CGPoint
     public var recentEvents: [MacEvent]
+    public var remoteServer: RemoteServerState
 
     public var frontmostWindow: WindowInfo? {
         windows.first(where: { $0.isFrontmost })
@@ -171,9 +273,15 @@ public struct WorldState: Sendable, Equatable {
         thermal: ThermalLevel = .nominal,
         isFullScreenActive: Bool = false,
         isScreenSharingActive: Bool = false,
+        isCameraOrMicActive: Bool = false,
+        isLowPowerModeEnabled: Bool = false,
+        isFocusModeActive: Bool = false,
         isDeepWorkTyping: Bool = false,
         isWiFiConnected: Bool = true,
         isMusicPlaying: Bool = false,
+        isUniversalMediaPlaying: Bool = false,
+        frontmostAppCategory: AppContextCategory = .general,
+        frontmostBundleID: String? = nil,
         idleSeconds: TimeInterval = 0,
         continuousActiveSeconds: TimeInterval = 0,
         currentHour: Int = 14,
@@ -185,7 +293,8 @@ public struct WorldState: Sendable, Equatable {
         windows: [WindowInfo] = [],
         searchBarFrame: CGRect? = nil,
         mouseLocation: CGPoint = .zero,
-        recentEvents: [MacEvent] = []
+        recentEvents: [MacEvent] = [],
+        remoteServer: RemoteServerState = RemoteServerState()
     ) {
         self.timestamp = timestamp
         self.screen = screen
@@ -196,9 +305,15 @@ public struct WorldState: Sendable, Equatable {
         self.thermal = thermal
         self.isFullScreenActive = isFullScreenActive
         self.isScreenSharingActive = isScreenSharingActive
+        self.isCameraOrMicActive = isCameraOrMicActive
+        self.isLowPowerModeEnabled = isLowPowerModeEnabled
+        self.isFocusModeActive = isFocusModeActive
         self.isDeepWorkTyping = isDeepWorkTyping
         self.isWiFiConnected = isWiFiConnected
         self.isMusicPlaying = isMusicPlaying
+        self.isUniversalMediaPlaying = isUniversalMediaPlaying
+        self.frontmostAppCategory = frontmostAppCategory
+        self.frontmostBundleID = frontmostBundleID
         self.idleSeconds = idleSeconds
         self.continuousActiveSeconds = continuousActiveSeconds
         self.currentHour = currentHour
@@ -211,5 +326,6 @@ public struct WorldState: Sendable, Equatable {
         self.searchBarFrame = searchBarFrame
         self.mouseLocation = mouseLocation
         self.recentEvents = recentEvents
+        self.remoteServer = remoteServer
     }
 }

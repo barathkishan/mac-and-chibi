@@ -47,7 +47,8 @@ public struct BrainDrives: Sendable, Equatable {
     public mutating func update(
         from world: WorldState,
         deltaTime: TimeInterval,
-        weights: PersonalityWeights
+        weights: PersonalityWeights,
+        isLearnedDeepFocusHour: Bool = false
     ) {
         let dt = deltaTime.isFinite ? max(0.0, deltaTime) : 0.0
         let decayBias = Self.sanitizedBias(weights.energyDecayRate)
@@ -84,7 +85,7 @@ public struct BrainDrives: Sendable, Equatable {
                 : 0.08
             sleepiness = Self.approach(sleepiness, toward: sleepTarget, rate: sleepRate, dt: dt)
 
-            let focusTarget = computeFocusTarget(world: world)
+            let focusTarget = computeFocusTarget(world: world, isLearnedDeepFocusHour: isLearnedDeepFocusHour)
             let focusRate = world.isDeepWorkTyping ? 0.85 : 0.14
             focusRespect = Self.approach(focusRespect, toward: focusTarget, rate: focusRate, dt: dt)
 
@@ -103,7 +104,8 @@ public struct BrainDrives: Sendable, Equatable {
                 playfulnessBias: playfulnessBias,
                 acrobaticsBias: acrobaticsBias,
                 impulsivenessBias: impulsivenessBias,
-                isHot: isHot
+                isHot: isHot,
+                isLearnedDeepFocusHour: isLearnedDeepFocusHour
             )
             let playRate = world.isMusicPlaying ? 0.18 : (0.05 + 0.03 * min(playfulnessBias, 2.0))
             playfulness = Self.approach(playfulness, toward: playTarget, rate: playRate, dt: dt)
@@ -136,10 +138,18 @@ public struct BrainDrives: Sendable, Equatable {
                 playfulness = Self.clamped(playfulness + bonus * min(playfulnessBias, 1.5))
                 curiosity = Self.clamped(curiosity + 0.08 * min(curiosityBias, 1.5))
 
+            case .devBuildFinished(_, let duration):
+                let bonus = duration >= 25.0 ? 0.22 : 0.14
+                playfulness = Self.clamped(playfulness + bonus * min(playfulnessBias, 1.5))
+                curiosity = Self.clamped(curiosity + 0.08 * min(curiosityBias, 1.5))
+
             case .bluetoothAudioConnected, .externalVolumeMounted, .newDownloadArrived,
                  .remoteClipboardSynced, .appCrashed:
                 curiosity = Self.clamped(curiosity + 0.15 * min(curiosityBias, 1.8))
                 sleepiness = Self.clamped(sleepiness - 0.05)
+
+            case .spaceChanged:
+                curiosity = Self.clamped(curiosity + 0.06 * min(curiosityBias, 1.5))
 
             case .trashEmptied, .screenshotTaken, .themeChanged:
                 playfulness = Self.clamped(playfulness + 0.10 * min(playfulnessBias, 1.5))
@@ -157,7 +167,12 @@ public struct BrainDrives: Sendable, Equatable {
                 sleepiness = Self.clamped(sleepiness - 0.35)
                 curiosity = Self.clamped(curiosity + 0.12 * min(curiosityBias, 1.5))
 
-            case .contentDroppedToClipboard, .userDoubleClicked, .userHoverLingered:
+            case .dropProcessingStarted, .contentDroppedToClipboard:
+                playfulness = Self.clamped(playfulness + 0.16 * min(playfulnessBias, 1.6))
+                sleepiness = Self.clamped(sleepiness - 0.20)
+                focusRespect = Self.clamped(focusRespect - 0.10)
+
+            case .userDoubleClicked, .userHoverLingered:
                 playfulness = Self.clamped(playfulness + 0.16 * min(playfulnessBias, 1.6))
                 sleepiness = Self.clamped(sleepiness - 0.20)
                 focusRespect = Self.clamped(focusRespect - 0.10)
@@ -177,6 +192,35 @@ public struct BrainDrives: Sendable, Equatable {
             case .throwSettled:
                 playfulness = Self.clamped(playfulness + 0.10 * min(playfulnessBias, 1.5))
                 curiosity = Self.clamped(curiosity + 0.05 * min(curiosityBias, 1.5))
+
+            case .webhookEvent(let kind, _, _):
+                switch kind {
+                case .buildSuccess:
+                    playfulness = Self.clamped(playfulness + 0.14 * min(playfulnessBias, 1.5))
+                    curiosity = Self.clamped(curiosity + 0.08 * min(curiosityBias, 1.5))
+                case .agentDone:
+                    playfulness = Self.clamped(playfulness + 0.10 * min(playfulnessBias, 1.5))
+                    curiosity = Self.clamped(curiosity + 0.10 * min(curiosityBias, 1.5))
+                case .agentWaiting:
+                    focusRespect = Self.clamped(focusRespect + 0.12)
+                    curiosity = Self.clamped(curiosity + 0.06 * min(curiosityBias, 1.5))
+                case .buildFailed:
+                    curiosity = Self.clamped(curiosity + 0.12 * min(curiosityBias, 1.5))
+                    sleepiness = Self.clamped(sleepiness - 0.06)
+                    playfulness = Self.clamped(playfulness - 0.04)
+                }
+
+            case .remoteServerGamingModeChanged(let isGaming):
+                if isGaming {
+                    playfulness = Self.clamped(playfulness - 0.08)
+                } else {
+                    curiosity = Self.clamped(curiosity + 0.10 * min(curiosityBias, 1.5))
+                }
+
+            case .remoteServerJobFinished(_, let duration):
+                let bonus = duration >= 25.0 ? 0.22 : 0.14
+                playfulness = Self.clamped(playfulness + bonus * min(playfulnessBias, 1.5))
+                curiosity = Self.clamped(curiosity + 0.08 * min(curiosityBias, 1.5))
             }
         }
     }
@@ -216,6 +260,9 @@ public struct BrainDrives: Sendable, Equatable {
         }
         if isLateNight {
             target -= 0.16 * min(decayBias, 2.0)
+        }
+        if world.isLowPowerModeEnabled {
+            target -= 0.08
         }
         if world.idleSeconds >= 120.0 && world.power.isPluggedIn {
             target = min(target, 0.72)
@@ -257,24 +304,31 @@ public struct BrainDrives: Sendable, Equatable {
             target += (0.35 - energy) * 0.65 * min(napBias, 1.8)
         }
 
-        if world.isMusicPlaying && !isLateNight && world.idleSeconds < 60.0 {
+        let isMediaVibing = world.isMusicPlaying
+            || (world.isUniversalMediaPlaying && !world.isCameraOrMicActive && !world.isFullScreenActive)
+        if isMediaVibing && !isLateNight && world.idleSeconds < 60.0 {
             target -= 0.15
         }
 
         return Self.clamped(target)
     }
 
-    private func computeFocusTarget(world: WorldState) -> Double {
+    private func computeFocusTarget(world: WorldState, isLearnedDeepFocusHour: Bool) -> Double {
         if world.isDeepWorkTyping {
             return 0.95
         }
+        let isMediaVibing = world.isMusicPlaying
+            || (world.isUniversalMediaPlaying && !world.isCameraOrMicActive && !world.isFullScreenActive)
         var target = 0.22
-        if world.isFullScreenActive || world.isScreenSharingActive {
+        if world.isFullScreenActive || world.isScreenSharingActive || world.isFocusModeActive || world.isCameraOrMicActive {
             target = 0.85
         } else if world.sustainedHighCPUSeconds >= 8.0 {
             target = 0.55
-        } else if world.isMusicPlaying {
+        } else if isMediaVibing {
             target = 0.15
+        }
+        if isLearnedDeepFocusHour {
+            target = max(target, 0.78)
         }
         return Self.clamped(target)
     }
@@ -313,10 +367,13 @@ public struct BrainDrives: Sendable, Equatable {
         playfulnessBias: Double,
         acrobaticsBias: Double,
         impulsivenessBias: Double,
-        isHot: Bool
+        isHot: Bool,
+        isLearnedDeepFocusHour: Bool
     ) -> Double {
+        let isMediaVibing = world.isMusicPlaying
+            || (world.isUniversalMediaPlaying && !world.isCameraOrMicActive && !world.isFullScreenActive)
         var target = 0.32 * min(playfulnessBias, 2.5)
-        if world.isMusicPlaying {
+        if isMediaVibing {
             target += 0.28 * min(playfulnessBias, 2.0)
         }
         if world.continuousActiveSeconds > 1200 && !world.isDeepWorkTyping {
@@ -331,6 +388,9 @@ public struct BrainDrives: Sendable, Equatable {
             target *= 0.45
         }
         target *= (0.35 + 0.65 * energy)
+        if isLearnedDeepFocusHour {
+            target = min(target, 0.48)
+        }
         return Self.clamped(target)
     }
 

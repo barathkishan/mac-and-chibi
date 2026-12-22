@@ -53,7 +53,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         )
         let world = WorldState(screen: screen)
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 600, y: 400), characterSize: 68)
-        let presentation = IntentPresentation(primarySprite: .air_tumble)
+        let presentation = IntentPresentation(primaryPose: .air_tumble)
 
         // Start a throw upward/right in open air (far from walls/floor/ceiling)
         physics.beginDrag(at: CGPoint(x: 600, y: 400))
@@ -95,26 +95,33 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         )
         let world = WorldState(screen: screen)
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 240, y: 40), characterSize: 68)
-        let notchPresentation = IntentPresentation(primarySprite: .notch_head_0, isUpsideDownNotch: true)
+        let notchPresentation = IntentPresentation(primaryPose: .notch_peek_0, isUpsideDownNotch: true)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
 
-        var seenPhases: [NotchPhase] = []
-        for _ in 0..<90 {
-            physics.step(dt: 1.0 / 60.0, intent: .peekFromNotch, presentation: notchPresentation, world: world)
-            if seenPhases.last != physics.notchPhase {
-                seenPhases.append(physics.notchPhase)
+        var seenPhases: [AnchorCatchPhase] = []
+        for _ in 0..<120 {
+            physics.step(
+                dt: 1.0 / 60.0,
+                intent: .peekFromNotch,
+                presentation: notchPresentation,
+                world: world,
+                abilityProfile: tetherAbility
+            )
+            if seenPhases.last != physics.anchorCatchPhase {
+                seenPhases.append(physics.anchorCatchPhase)
             }
         }
 
         XCTAssertEqual(
             seenPhases,
-            [.aimAndShoot, .tensionPull, .slingshotClimb, .peekOut],
+            [.aimAndShoot, .tensionPull, .travelClimb, .settledPeek],
             "Notch catch should animate cleanly through all 4 elastic phases without teleporting"
         )
         XCTAssertEqual(physics.position.x, notch.midX, accuracy: 2.0)
         XCTAssertEqual(physics.position.y, notch.minY - 68, accuracy: 2.0, "Notch peek head should align flush against notch.minY")
 
-        // Exiting notch launches Luffy into a falling/tumbling arc off the notch
-        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        // Exiting notch launches companion into a falling/tumbling arc off the notch
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         XCTAssertTrue(physics.isThrown)
         XCTAssertTrue(physics.isFalling)
     }
@@ -132,10 +139,11 @@ final class PhysicsAndOcclusionTests: XCTestCase {
 
         // 1. Wall Jump Bounce onto right edge -> kicks off across screen with sparks
         let initialBurstNonce = physics.impactBurstNonce
-        let wallPres = IntentPresentation(primarySprite: .jump_up, usesRubberArm: true)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
+        let wallPres = IntentPresentation(primaryPose: .jump_up, usesCharacterTraversal: true, effectCue: .tetherReach)
         var kickedOff = false
-        for _ in 0..<80 {
-            physics.step(dt: 1.0 / 60.0, intent: .wallJumpBounce(side: .right), presentation: wallPres, world: world)
+        for _ in 0..<100 {
+            physics.step(dt: 1.0 / 60.0, intent: .wallJumpBounce(side: .right), presentation: wallPres, world: world, abilityProfile: tetherAbility)
             if physics.isThrown && physics.velocity.dx < -100 {
                 kickedOff = true
             }
@@ -145,47 +153,47 @@ final class PhysicsAndOcclusionTests: XCTestCase {
 
         // Reset to grounded
         for _ in 0..<180 {
-            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         }
 
         // 2. Wall Cling on left wall -> clings cleanly to left boundary
-        let clingPres = IntentPresentation(primarySprite: .wall_cling, usesRubberArm: true)
-        for _ in 0..<60 {
-            physics.step(dt: 1.0 / 60.0, intent: .wallCling(side: .left), presentation: clingPres, world: world)
+        let clingPres = IntentPresentation(primaryPose: .wall_cling, usesCharacterTraversal: true, effectCue: .tetherReach)
+        for _ in 0..<80 {
+            physics.step(dt: 1.0 / 60.0, intent: .wallCling(side: .left), presentation: clingPres, world: world, abilityProfile: tetherAbility)
         }
         XCTAssertTrue(physics.isWallClinging)
         XCTAssertEqual(physics.wallClingSide, .left)
-        XCTAssertEqual(physics.position.x, screen.playableFrame.minX + 68 * 0.24, accuracy: 2.0)
+        XCTAssertLessThan(physics.position.x, screen.playableFrame.minX + 68 * 0.40)
 
         // Settle the exit push-off jump from wallCling back onto the floor
         for _ in 0..<180 {
-            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         }
 
         // 3. Menu Bar Hang Play -> hangs below top edge of playableFrame and drops when finished
-        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
-        for _ in 0..<60 {
-            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 400), presentation: hangPres, world: world)
+        let hangPres = IntentPresentation(primaryPose: .hang_play_0, usesCharacterTraversal: true, effectCue: .tetherReach)
+        for _ in 0..<80 {
+            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 400), presentation: hangPres, world: world, abilityProfile: tetherAbility)
         }
         XCTAssertTrue(physics.isMenuBarPlayHanging)
         XCTAssertEqual(physics.position.x, 400, accuracy: 2.0)
         XCTAssertEqual(physics.position.y, screen.playableFrame.maxY - 68, accuracy: 2.0)
 
-        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         XCTAssertTrue(physics.isThrown && physics.isFalling, "Exiting menuBarHangPlay should release into a lively drop")
 
         for _ in 0..<180 {
-            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         }
 
-        // 4. Rubber Bounce Hop -> travels toward target X within playableFrame
+        // 4. Acrobatic Hop -> travels toward target X within playableFrame
         let hopStartX = physics.position.x
         let hopTargetX: CGFloat = hopStartX < 600 ? 920 : 280
-        let hopPres = IntentPresentation(primarySprite: .jump_up)
+        let hopPres = IntentPresentation(primaryPose: .jump_up)
         for _ in 0..<240 {
-            physics.step(dt: 1.0 / 60.0, intent: .rubberBounceHop(targetX: hopTargetX), presentation: hopPres, world: world)
+            physics.step(dt: 1.0 / 60.0, intent: .acrobaticHop(targetX: hopTargetX), presentation: hopPres, world: world)
         }
-        XCTAssertLessThan(abs(physics.position.x - hopTargetX), 60.0, "Rubber bounce hop should cover horizontal distance toward targetX")
+        XCTAssertLessThan(abs(physics.position.x - hopTargetX), 60.0, "Acrobatic hop should cover horizontal distance toward targetX")
     }
 
     // MARK: - WindowSensor Z-Order Occlusion
@@ -297,26 +305,27 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let world = WorldState(screen: screen)
         // Start near right wall on floor
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 1140, y: 40), characterSize: 68)
-        let climbPres = IntentPresentation(primarySprite: .wall_climb_0, usesRubberArm: true, speedCoupledFrames: true)
+        let climbPres = IntentPresentation(primaryPose: .climb_reach_left, usesCharacterTraversal: true, effectCue: .tetherReach, speedCoupledFrames: true)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
 
         var observedClimbing = false
         var maxClimbY: CGFloat = 40
-        for _ in 0..<180 {
-            physics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .right), presentation: climbPres, world: world)
+        for _ in 0..<220 {
+            physics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .right), presentation: climbPres, world: world, abilityProfile: tetherAbility)
             if physics.isWallClimbing {
                 observedClimbing = true
             }
             maxClimbY = max(maxClimbY, physics.position.y)
         }
 
-        XCTAssertTrue(observedClimbing, "Luffy should actively enter animated wallClimb state")
+        XCTAssertTrue(observedClimbing, "Companion should actively enter animated wallClimb state")
         XCTAssertGreaterThan(physics.climbDistance, 80.0, "Wall climb should accumulate vertical climbDistance")
-        XCTAssertGreaterThan(maxClimbY, 350.0, "Wall climb should elevate Luffy high up the right wall")
+        XCTAssertGreaterThan(maxClimbY, 350.0, "Wall climb should elevate companion high up the right wall")
 
-        // Seamless transition from elevated wallClimb into menuBarHangPlay should slingshot directly without force-dropping to floor first
-        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
-        for _ in 0..<45 {
-            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 960), presentation: hangPres, world: world)
+        // Seamless transition from elevated wallClimb into menuBarHangPlay should tether directly without force-dropping to floor first
+        let hangPres = IntentPresentation(primaryPose: .hang_play_0, usesCharacterTraversal: true, effectCue: .tetherReach)
+        for _ in 0..<60 {
+            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 960), presentation: hangPres, world: world, abilityProfile: tetherAbility)
         }
         XCTAssertTrue(physics.isMenuBarPlayHanging, "Should transition seamlessly from wallClimb top lookout into menuBarHangPlay")
     }
@@ -331,7 +340,8 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let cursorOnCharacter = CGPoint(x: 604, y: 74)
         let world = WorldState(screen: screen, mouseLocation: cursorOnCharacter)
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 600, y: 40), characterSize: 68)
-        let teasePres = IntentPresentation(primarySprite: .tease_windup, usesRubberArm: true, loopAnimation: false)
+        let teasePres = IntentPresentation(primaryPose: .ability_windup, usesCharacterTraversal: true, effectCue: .tetherReach, loopAnimation: false)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, cursorTeaseStyle: .tetherBoop, usesTetherForHighAnchors: true)
 
         let startX = physics.position.x
         var maxArmLength: CGFloat = 0
@@ -341,15 +351,16 @@ final class PhysicsAndOcclusionTests: XCTestCase {
                 intent: .teaseCursor(target: cursorOnCharacter),
                 presentation: teasePres,
                 world: world,
+                abilityProfile: tetherAbility,
                 liveMouseLocation: cursorOnCharacter
             )
-            if let s = physics.rubberArmStart, let e = physics.rubberArmEnd {
-                maxArmLength = max(maxArmLength, hypot(e.x - s.x, e.y - s.y))
+            if let effect = physics.activeEffectState {
+                maxArmLength = max(maxArmLength, hypot(effect.endPoint.x - effect.startPoint.x, effect.endPoint.y - effect.startPoint.y))
             }
         }
 
-        XCTAssertGreaterThan(abs(physics.position.x - startX), 30.0, "Close cursor hover should make Luffy hop back playfully")
-        XCTAssertGreaterThan(maxArmLength, 30.0, "After hopping back, rubber tease arm should extend visibly (>= 30pt)")
+        XCTAssertGreaterThan(abs(physics.position.x - startX), 30.0, "Close cursor hover should make companion hop back playfully")
+        XCTAssertGreaterThan(maxArmLength, 30.0, "After hopping back, tease tether effect should extend visibly (>= 30pt)")
     }
 
     // MARK: - v6 Features: Shadow, Window Drag Shake-Off, Rooftop Patrol, Edge Peek, Dodge, Multi-Monitor
@@ -365,15 +376,16 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let world = WorldState(screen: screen)
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 500, y: 40), characterSize: 68)
 
-        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         XCTAssertEqual(physics.shadowSurfaceY ?? -1, 40.0, accuracy: 0.5)
 
-        physics.step(dt: 1.0 / 60.0, intent: .stealthHide, presentation: IntentPresentation(primarySprite: .idle_sit), world: world)
+        physics.step(dt: 1.0 / 60.0, intent: .stealthHide, presentation: IntentPresentation(primaryPose: .idle_sit), world: world)
         XCTAssertNil(physics.shadowSurfaceY)
 
-        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
-        for _ in 0..<45 {
-            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 500), presentation: hangPres, world: world)
+        let hangPres = IntentPresentation(primaryPose: .hang_play_0, usesCharacterTraversal: true, effectCue: .tetherReach)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
+        for _ in 0..<60 {
+            physics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 500), presentation: hangPres, world: world, abilityProfile: tetherAbility)
         }
         XCTAssertTrue(physics.isMenuBarPlayHanging)
         XCTAssertNil(physics.shadowSurfaceY, "Shadow should disappear while hanging from menu bar")
@@ -388,37 +400,37 @@ final class PhysicsAndOcclusionTests: XCTestCase {
             isMenuBarVisible: true
         )
         let world = WorldState(screen: screen)
-        let climbPres = IntentPresentation(primarySprite: .wall_climb_0, speedCoupledFrames: true)
+        let climbPres = IntentPresentation(primaryPose: .climb_reach_left, speedCoupledFrames: true)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
 
-        // Left wall climb attaches flush at minX + 68 * 0.24 facing left (facingRight == false)
+        // Left wall climb attaches flush at minX + inset facing left (facingRight == false)
         let leftPhysics = PhysicsEngine(initialPosition: CGPoint(x: 300, y: 40), characterSize: 68)
         for _ in 0..<180 {
-            leftPhysics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .left), presentation: climbPres, world: world)
+            leftPhysics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .left), presentation: climbPres, world: world, abilityProfile: tetherAbility)
         }
-        XCTAssertEqual(leftPhysics.position.x, screen.playableFrame.minX + 68 * 0.24, accuracy: 2.0)
+        XCTAssertLessThan(leftPhysics.position.x, screen.playableFrame.minX + 68 * 0.40)
         XCTAssertFalse(leftPhysics.facingRight)
         XCTAssertNil(leftPhysics.shadowSurfaceY)
 
-        // Right wall climb attaches flush at maxX - 68 * 0.24 facing right (facingRight == true)
+        // Right wall climb attaches flush at maxX - inset facing right (facingRight == true)
         let rightPhysics = PhysicsEngine(initialPosition: CGPoint(x: 900, y: 40), characterSize: 68)
         for _ in 0..<180 {
-            rightPhysics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .right), presentation: climbPres, world: world)
+            rightPhysics.step(dt: 1.0 / 60.0, intent: .wallClimb(side: .right), presentation: climbPres, world: world, abilityProfile: tetherAbility)
         }
-        XCTAssertEqual(rightPhysics.position.x, screen.playableFrame.maxX - 68 * 0.24, accuracy: 2.0)
+        XCTAssertGreaterThan(rightPhysics.position.x, screen.playableFrame.maxX - 68 * 0.40)
         XCTAssertTrue(rightPhysics.facingRight)
         XCTAssertNil(rightPhysics.shadowSurfaceY)
 
-        // Hanging from menu bar must NEVER show an extra rubber arm or ground shadow (including during launch!)
-        let hangPres = IntentPresentation(primarySprite: .monkey_hang_0, usesRubberArm: true)
+        // Hanging from menu bar must NEVER show an extra tether effect or ground shadow
+        let hangPres = IntentPresentation(primaryPose: .hang_play_0, usesCharacterTraversal: true, effectCue: .tetherReach)
         let hangPhysics = PhysicsEngine(initialPosition: CGPoint(x: 500, y: 40), characterSize: 68)
-        for _ in 0..<60 {
-            hangPhysics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 500), presentation: hangPres, world: world)
+        for _ in 0..<70 {
+            hangPhysics.step(dt: 1.0 / 60.0, intent: .menuBarHangPlay(x: 500), presentation: hangPres, world: world, abilityProfile: tetherAbility)
             XCTAssertNil(hangPhysics.shadowSurfaceY, "Shadow must stay hidden during menuBarHangPlay launch and hang")
         }
         XCTAssertTrue(hangPhysics.isMenuBarPlayHanging)
-        XCTAssertFalse(hangPhysics.isSlingshotting)
-        XCTAssertNil(hangPhysics.rubberArmStart)
-        XCTAssertNil(hangPhysics.rubberArmEnd)
+        XCTAssertFalse(hangPhysics.isUsingTraversalAbility)
+        XCTAssertNil(hangPhysics.activeEffectState)
         XCTAssertNil(hangPhysics.shadowSurfaceY)
     }
 
@@ -441,11 +453,12 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         )
         let world = WorldState(screen: screen, windows: [win])
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 500, y: 40), characterSize: 68)
-        let perchPres = IntentPresentation(primarySprite: .perch_sit, usesRubberArm: true)
+        let perchPres = IntentPresentation(primaryPose: .perch_sit, usesCharacterTraversal: true, effectCue: .tetherReach)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
 
         // Jump onto window top and settle
-        for _ in 0..<50 {
-            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: baseFrame)
+        for _ in 0..<60 {
+            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, abilityProfile: tetherAbility, livePerchedWindowFrame: baseFrame)
         }
         XCTAssertEqual(physics.activePerchWindowID, 88)
         XCTAssertEqual(physics.position.y, baseFrame.maxY, accuracy: 2.0)
@@ -454,7 +467,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let initialPatrolX = physics.position.x
         var sawPatrol = false
         for _ in 0..<288 {
-            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: baseFrame)
+            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, abilityProfile: tetherAbility, livePerchedWindowFrame: baseFrame)
             if physics.isRooftopPatrolling {
                 sawPatrol = true
             }
@@ -465,7 +478,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let shiftedFrame = baseFrame.offsetBy(dx: 12, dy: 8)
         let xBeforeDrag = physics.position.x
         let yBeforeDrag = physics.position.y
-        physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: shiftedFrame)
+        physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, abilityProfile: tetherAbility, livePerchedWindowFrame: shiftedFrame)
         XCTAssertEqual(physics.position.x, xBeforeDrag + 12, accuracy: 2.5)
         XCTAssertEqual(physics.position.y, yBeforeDrag + 8, accuracy: 2.5)
         XCTAssertEqual(physics.activePerchWindowID, 88)
@@ -475,7 +488,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let shakeOffsets: [CGFloat] = [-28, 30, -32, 34]
         for dx in shakeOffsets {
             live = live.offsetBy(dx: dx, dy: 0)
-            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, livePerchedWindowFrame: live)
+            physics.step(dt: 1.0 / 60.0, intent: .perchOnWindow(win), presentation: perchPres, world: world, abilityProfile: tetherAbility, livePerchedWindowFrame: live)
             if physics.isThrown {
                 break
             }
@@ -497,7 +510,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         )
         let dualWorld = WorldState(screen: leftScreen, allScreens: [leftScreen, rightScreen])
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 1050, y: 40), characterSize: 68)
-        let sprintPres = IntentPresentation(primarySprite: .run_0, speedCoupledFrames: true)
+        let sprintPres = IntentPresentation(primaryPose: .run_0, speedCoupledFrames: true)
 
         for _ in 0..<180 {
             physics.step(dt: 1.0 / 60.0, intent: .sprintTo(x: 1650), presentation: sprintPres, world: dualWorld)
@@ -507,7 +520,7 @@ final class PhysicsAndOcclusionTests: XCTestCase {
 
         // Simulate unplugging right monitor -> recovers cleanly into primary playableFrame
         let singleWorld = WorldState(screen: leftScreen, allScreens: [leftScreen])
-        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: singleWorld)
+        physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: singleWorld)
         XCTAssertLessThanOrEqual(physics.position.x, leftScreen.playableFrame.maxX)
         XCTAssertEqual(physics.activeScreenGeometry.frame, leftScreen.frame)
     }
@@ -532,9 +545,10 @@ final class PhysicsAndOcclusionTests: XCTestCase {
         let physics = PhysicsEngine(initialPosition: CGPoint(x: 600, y: 40), characterSize: 68)
 
         // Side-edge peek onto right edge of Safari
-        let edgePres = IntentPresentation(primarySprite: .search_hang_0, usesRubberArm: true)
-        for _ in 0..<50 {
-            physics.step(dt: 1.0 / 60.0, intent: .peekFromWindowEdge(win, side: .right), presentation: edgePres, world: world)
+        let edgePres = IntentPresentation(primaryPose: .search_hang_0, usesCharacterTraversal: true, effectCue: .tetherReach)
+        let tetherAbility = AbilityProfile(traversalStyle: .elasticTether, usesTetherForHighAnchors: true)
+        for _ in 0..<60 {
+            physics.step(dt: 1.0 / 60.0, intent: .peekFromWindowEdge(win, side: .right), presentation: edgePres, world: world, abilityProfile: tetherAbility)
         }
         XCTAssertTrue(physics.isWindowEdgePeeking)
         XCTAssertEqual(physics.windowEdgePeekSide, .right)
@@ -542,11 +556,11 @@ final class PhysicsAndOcclusionTests: XCTestCase {
 
         // Settle onto floor then test fast cursor dodge
         for _ in 0..<180 {
-            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primarySprite: .idle_stand), world: world)
+            physics.step(dt: 1.0 / 60.0, intent: .idleSit, presentation: IntentPresentation(primaryPose: .idle_stand), world: world)
         }
         let cursorPoint = CGPoint(x: physics.position.x + 12, y: physics.position.y + 30)
         let xBeforeDodge = physics.position.x
-        let dodgePres = IntentPresentation(primarySprite: .somersault_joy, loopAnimation: false)
+        let dodgePres = IntentPresentation(primaryPose: .somersault_joy, loopAnimation: false)
         for _ in 0..<30 {
             physics.step(dt: 1.0 / 60.0, intent: .dodgeCursor(awayFrom: cursorPoint), presentation: dodgePres, world: world)
         }

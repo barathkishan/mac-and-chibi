@@ -3,60 +3,190 @@ import AppKit
 import CoreGraphics
 import CoreAudio
 import AudioToolbox
-import IOKit
-import IOKit.hidsystem
 import MacAndChibiCore
 
-/// Monitors output volume/mute, appearance theme shifts, app crashes, system wake,
-/// Caps Lock typing duration, and rapid deep-work typing cadence (S11, S24–S27, S29).
+/// Monitors event-driven output volume/mute & universal media playback (S24, S32),
+/// appearance theme shifts (S25), app crashes (S26), system wake (S27),
+/// Focus/DND mode (S31), Spaces swipes (S34), Caps Lock typing duration (S29),
+/// and rapid deep-work typing cadence (S11).
 @MainActor
 internal final class SystemEventsSensor {
     struct Snapshot: Sendable {
         let outputVolume: Float
         let isMuted: Bool
+        let isUniversalMediaPlaying: Bool
+        let isFocusModeActive: Bool
         let isDarkMode: Bool
         let isCapsLockOn: Bool
         let capsLockTypingSeconds: TimeInterval
         let isDeepWorkTyping: Bool
     }
 
+    private struct AudioState: Sendable {
+        let volume: Float
+        let isMuted: Bool
+        let isUniversalMediaPlaying: Bool
+    }
+
+    private struct AudioListenerRegistration {
+        let objectID: AudioObjectID
+        let address: AudioObjectPropertyAddress
+        let block: AudioObjectPropertyListenerBlock
+    }
+
     private final class CleanupState: @unchecked Sendable {
         private let lock = NSLock()
-        var themeObserver: NSObjectProtocol?
-        var terminateObserver: NSObjectProtocol?
-        var wakeObserver: NSObjectProtocol?
-        var globalEventMonitor: Any?
+        private var themeObserver: NSObjectProtocol?
+        private var terminateObserver: NSObjectProtocol?
+        private var wakeObserver: NSObjectProtocol?
+        private var spaceObserver: NSObjectProtocol?
+        private var globalEventMonitor: Any?
+        private var audioQueue: DispatchQueue?
+        private var systemAudioListener: AudioListenerRegistration?
+        private var deviceAudioListeners: [AudioListenerRegistration] = []
+
+        func setThemeObserver(_ observer: NSObjectProtocol?) {
+            lock.lock()
+            let previous = themeObserver
+            themeObserver = observer
+            lock.unlock()
+            if let previous {
+                DistributedNotificationCenter.default().removeObserver(previous)
+            }
+        }
+
+        func setTerminateObserver(_ observer: NSObjectProtocol?) {
+            lock.lock()
+            let previous = terminateObserver
+            terminateObserver = observer
+            lock.unlock()
+            if let previous {
+                NSWorkspace.shared.notificationCenter.removeObserver(previous)
+            }
+        }
+
+        func setWakeObserver(_ observer: NSObjectProtocol?) {
+            lock.lock()
+            let previous = wakeObserver
+            wakeObserver = observer
+            lock.unlock()
+            if let previous {
+                NSWorkspace.shared.notificationCenter.removeObserver(previous)
+            }
+        }
+
+        func setSpaceObserver(_ observer: NSObjectProtocol?) {
+            lock.lock()
+            let previous = spaceObserver
+            spaceObserver = observer
+            lock.unlock()
+            if let previous {
+                NSWorkspace.shared.notificationCenter.removeObserver(previous)
+            }
+        }
+
+        func setGlobalEventMonitor(_ monitor: Any?) {
+            lock.lock()
+            let previous = globalEventMonitor
+            globalEventMonitor = monitor
+            lock.unlock()
+            if let previous {
+                NSEvent.removeMonitor(previous)
+            }
+        }
+
+        func setAudioQueue(_ queue: DispatchQueue?) {
+            lock.lock()
+            audioQueue = queue
+            lock.unlock()
+        }
+
+        func setSystemAudioListener(_ registration: AudioListenerRegistration?) {
+            lock.lock()
+            let previous = systemAudioListener
+            let queue = audioQueue
+            systemAudioListener = registration
+            lock.unlock()
+
+            if let previous {
+                var addr = previous.address
+                AudioObjectRemovePropertyListenerBlock(previous.objectID, &addr, queue, previous.block)
+            }
+        }
+
+        func replaceDeviceAudioListeners(_ registrations: [AudioListenerRegistration]) {
+            lock.lock()
+            let previous = deviceAudioListeners
+            let queue = audioQueue
+            deviceAudioListeners = registrations
+            lock.unlock()
+
+            for item in previous {
+                var addr = item.address
+                AudioObjectRemovePropertyListenerBlock(item.objectID, &addr, queue, item.block)
+            }
+        }
 
         func invalidateAll() {
             lock.lock()
             let theme = themeObserver
             let terminate = terminateObserver
             let wake = wakeObserver
+            let space = spaceObserver
             let monitor = globalEventMonitor
+            let queue = audioQueue
+            let sysAudio = systemAudioListener
+            let devAudio = deviceAudioListeners
             themeObserver = nil
             terminateObserver = nil
             wakeObserver = nil
+            spaceObserver = nil
             globalEventMonitor = nil
+            audioQueue = nil
+            systemAudioListener = nil
+            deviceAudioListeners = []
             lock.unlock()
 
             if let theme {
                 DistributedNotificationCenter.default().removeObserver(theme)
             }
+            let workspaceCenter = NSWorkspace.shared.notificationCenter
             if let terminate {
-                NSWorkspace.shared.notificationCenter.removeObserver(terminate)
+                workspaceCenter.removeObserver(terminate)
             }
             if let wake {
-                NSWorkspace.shared.notificationCenter.removeObserver(wake)
+                workspaceCenter.removeObserver(wake)
+            }
+            if let space {
+                workspaceCenter.removeObserver(space)
             }
             if let monitor {
                 NSEvent.removeMonitor(monitor)
             }
+            for item in devAudio {
+                var addr = item.address
+                AudioObjectRemovePropertyListenerBlock(item.objectID, &addr, queue, item.block)
+            }
+            if let sysAudio {
+                var addr = sysAudio.address
+                AudioObjectRemovePropertyListenerBlock(sysAudio.objectID, &addr, queue, sysAudio.block)
+            }
         }
     }
 
+    private static let spaceChangeDebounceInterval: TimeInterval = 1.2
+    private static let focusPermissionRetryInterval: TimeInterval = 30.0
+
     var onEvent: ((MacEvent) -> Void)?
 
+    private let hidMonitor: HIDSystemMonitor
+
     private var isRunning = false
+    private var outputVolume: Float = 0.5
+    private var isMuted: Bool = false
+    private var isUniversalMediaPlaying: Bool = false
+    private var monitoredOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+
     private var isDarkMode: Bool
     private var isCapsLockOn: Bool = false
     private var capsLockTypingSeconds: TimeInterval = 0
@@ -66,15 +196,24 @@ internal final class SystemEventsSensor {
     private var sustainedKeyDownTypingSeconds: TimeInterval = 0
     private var hasObservedGlobalKeyEvents = false
     private var reportedCrashFiles: Set<String> = []
+    private var lastSpaceChangeDate: Date?
+
+    private var cachedFocusMTime: Date?
+    private var cachedFocusActive: Bool = false
+    private var lastFocusPermissionErrorDate: Date?
 
     private let diagnosticReportsURL: URL
+    private let focusAssertionsURL: URL
     private let cleanupState = CleanupState()
 
-    init() {
+    init(hidMonitor: HIDSystemMonitor) {
+        self.hidMonitor = hidMonitor
         self.isDarkMode = Self.readIsDarkMode()
-        self.isCapsLockOn = Self.readIsCapsLockOn()
-        self.diagnosticReportsURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+        self.isCapsLockOn = hidMonitor.readCapsLockOn()
+
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        self.diagnosticReportsURL = home.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+        self.focusAssertionsURL = home.appendingPathComponent("Library/DoNotDisturb/DB/Assertions.json", isDirectory: false)
     }
 
     deinit {
@@ -86,35 +225,45 @@ internal final class SystemEventsSensor {
         isRunning = true
 
         isDarkMode = Self.readIsDarkMode()
-        isCapsLockOn = Self.readIsCapsLockOn()
+        isCapsLockOn = hidMonitor.readCapsLockOn()
         capsLockTypingSeconds = 0
         lastCapsLockKeyDownDate = nil
         recentKeyDownDates = []
         lastSampleDate = Date()
         sustainedKeyDownTypingSeconds = 0
         hasObservedGlobalKeyEvents = false
+        lastSpaceChangeDate = nil
+        cachedFocusMTime = nil
+        cachedFocusActive = false
+        lastFocusPermissionErrorDate = nil
 
+        installAudioListeners()
         installThemeObserver()
         installCrashObserver()
         installWakeObserver()
+        installSpaceChangeObserver()
         installGlobalKeyMonitor()
     }
 
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        monitoredOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        isUniversalMediaPlaying = false
         capsLockTypingSeconds = 0
         lastCapsLockKeyDownDate = nil
         recentKeyDownDates = []
         lastSampleDate = nil
         sustainedKeyDownTypingSeconds = 0
         hasObservedGlobalKeyEvents = false
+        lastSpaceChangeDate = nil
+        cachedFocusMTime = nil
+        cachedFocusActive = false
+        lastFocusPermissionErrorDate = nil
         cleanupState.invalidateAll()
     }
 
     func sample(now: Date = Date()) -> Snapshot {
-        let (volume, muted) = Self.readAudioVolumeAndMute()
-
         let rawDt = lastSampleDate.map { now.timeIntervalSince($0) } ?? 1.0
         let dt = min(max(rawDt, 0), 5.0)
         lastSampleDate = now
@@ -126,13 +275,13 @@ internal final class SystemEventsSensor {
             onEvent?(.themeChanged(isLight: !currentDarkMode))
         }
 
-        // Permission-free hardware Caps Lock + HID idle recency (IOHIDSystem + fallback CGEventSource).
+        // Permission-free hardware Caps Lock + HID idle recency via shared persistent HIDSystemMonitor.
         let wasCapsLockOn = isCapsLockOn
-        isCapsLockOn = Self.readIsCapsLockOn()
+        isCapsLockOn = hidMonitor.readCapsLockOn()
         let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
         let cgKeyRecentlyPressed = keyIdle.isFinite && keyIdle >= 0 && keyIdle < 2.5
         let monitorKeyRecentlyPressed = lastCapsLockKeyDownDate.map { now.timeIntervalSince($0) <= 2.5 } ?? false
-        let hidIdleSeconds = Self.readHIDIdleSeconds()
+        let hidIdleSeconds = hidMonitor.readHIDIdleSeconds()
 
         if !isCapsLockOn || rawDt > 10.0 {
             lastCapsLockKeyDownDate = nil
@@ -168,14 +317,205 @@ internal final class SystemEventsSensor {
             && cgKeyRecentlyPressed
         let isDeepWorkTyping = monitorDeepWork || permissionFreeDeepWork
 
+        // S31: Safe mtime-cached read-only Focus / DND status.
+        let isFocusModeActive = readIsFocusModeActive(now: now)
+
         return Snapshot(
-            outputVolume: volume,
-            isMuted: muted,
+            outputVolume: outputVolume,
+            isMuted: isMuted,
+            isUniversalMediaPlaying: isUniversalMediaPlaying,
+            isFocusModeActive: isFocusModeActive,
             isDarkMode: isDarkMode,
             isCapsLockOn: isCapsLockOn,
             capsLockTypingSeconds: capsLockTypingSeconds,
             isDeepWorkTyping: isDeepWorkTyping
         )
+    }
+
+    // MARK: - Event-Driven CoreAudio (S24 & S32)
+
+    private func installAudioListeners() {
+        let listenerQueue = DispatchQueue(
+            label: "com.macandchibi.perception.audio.state",
+            qos: .utility
+        )
+        cleanupState.setAudioQueue(listenerQueue)
+
+        var defaultDeviceAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let systemBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.rebindDefaultOutputDevice(queue: listenerQueue)
+            }
+        }
+
+        let systemStatus = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultDeviceAddress,
+            listenerQueue,
+            systemBlock
+        )
+        if systemStatus == noErr {
+            cleanupState.setSystemAudioListener(
+                AudioListenerRegistration(
+                    objectID: AudioObjectID(kAudioObjectSystemObject),
+                    address: defaultDeviceAddress,
+                    block: systemBlock
+                )
+            )
+        }
+
+        rebindDefaultOutputDevice(queue: listenerQueue)
+    }
+
+    private func rebindDefaultOutputDevice(queue: DispatchQueue) {
+        guard isRunning else { return }
+
+        let deviceID = Self.readDefaultOutputDeviceID()
+        monitoredOutputDeviceID = deviceID
+
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+            cleanupState.replaceDeviceAudioListeners([])
+            outputVolume = 0.5
+            isMuted = false
+            isUniversalMediaPlaying = false
+            return
+        }
+
+        let initialState = Self.readAudioState(for: deviceID)
+        outputVolume = initialState.volume
+        isMuted = initialState.isMuted
+        isUniversalMediaPlaying = initialState.isUniversalMediaPlaying
+
+        let candidateAddresses: [AudioObjectPropertyAddress] = [
+            AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: 1
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: 2
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+        ]
+
+        var registrations: [AudioListenerRegistration] = []
+        registrations.reserveCapacity(candidateAddresses.count)
+
+        for candidate in candidateAddresses {
+            var address = candidate
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
+
+            let deviceBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                let updated = Self.readAudioState(for: deviceID)
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isRunning,
+                          self.monitoredOutputDeviceID == deviceID
+                    else {
+                        return
+                    }
+                    self.outputVolume = updated.volume
+                    self.isMuted = updated.isMuted
+                    self.isUniversalMediaPlaying = updated.isUniversalMediaPlaying
+                }
+            }
+
+            let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, queue, deviceBlock)
+            if status == noErr {
+                registrations.append(
+                    AudioListenerRegistration(
+                        objectID: deviceID,
+                        address: address,
+                        block: deviceBlock
+                    )
+                )
+            }
+        }
+
+        cleanupState.replaceDeviceAudioListeners(registrations)
+    }
+
+    // MARK: - Focus / DND Mode (S31)
+
+    private func readIsFocusModeActive(now: Date) -> Bool {
+        if let lastErr = lastFocusPermissionErrorDate,
+           now.timeIntervalSince(lastErr) < Self.focusPermissionRetryInterval {
+            return false
+        }
+
+        let mtime: Date?
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: focusAssertionsURL.path)
+            mtime = attributes[.modificationDate] as? Date
+        } catch {
+            let nsError = error as NSError
+            if nsError.code == NSFileReadNoPermissionError || nsError.code == Int(EPERM) || nsError.code == Int(EACCES) {
+                lastFocusPermissionErrorDate = now
+            }
+            cachedFocusMTime = nil
+            cachedFocusActive = false
+            return false
+        }
+
+        if let mtime, let cachedFocusMTime, mtime == cachedFocusMTime {
+            return cachedFocusActive
+        }
+
+        do {
+            let data = try Data(contentsOf: focusAssertionsURL)
+            lastFocusPermissionErrorDate = nil
+            let active = Self.parseFocusAssertionsActive(from: data)
+            cachedFocusMTime = mtime
+            cachedFocusActive = active
+            return active
+        } catch {
+            lastFocusPermissionErrorDate = now
+            cachedFocusMTime = nil
+            cachedFocusActive = false
+            return false
+        }
+    }
+
+    private static func parseFocusAssertionsActive(from data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dataEntries = root["data"] as? [[String: Any]]
+        else {
+            return false
+        }
+
+        for entry in dataEntries {
+            if let records = entry["storeAssertionRecords"] as? [Any], !records.isEmpty {
+                return true
+            }
+        }
+
+        return false
     }
 
     // MARK: - Observers
@@ -195,7 +535,7 @@ internal final class SystemEventsSensor {
                 }
             }
         }
-        cleanupState.themeObserver = observer
+        cleanupState.setThemeObserver(observer)
     }
 
     private func installCrashObserver() {
@@ -222,7 +562,7 @@ internal final class SystemEventsSensor {
                 )
             }
         }
-        cleanupState.terminateObserver = observer
+        cleanupState.setTerminateObserver(observer)
     }
 
     private func installWakeObserver() {
@@ -237,7 +577,21 @@ internal final class SystemEventsSensor {
                 self.onEvent?(.systemWokeUp(hour: wakeHour))
             }
         }
-        cleanupState.wakeObserver = observer
+        cleanupState.setWakeObserver(observer)
+    }
+
+    private func installSpaceChangeObserver() {
+        let observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let changedAt = Date()
+            Task { @MainActor [weak self] in
+                self?.handleActiveSpaceChanged(at: changedAt)
+            }
+        }
+        cleanupState.setSpaceObserver(observer)
     }
 
     private func installGlobalKeyMonitor() {
@@ -256,10 +610,20 @@ internal final class SystemEventsSensor {
                 )
             }
         }
-        cleanupState.globalEventMonitor = monitor
+        cleanupState.setGlobalEventMonitor(monitor)
     }
 
     // MARK: - Event Handling
+
+    private func handleActiveSpaceChanged(at now: Date) {
+        guard isRunning else { return }
+        if let lastSpaceChangeDate,
+           now.timeIntervalSince(lastSpaceChangeDate) < Self.spaceChangeDebounceInterval {
+            return
+        }
+        lastSpaceChangeDate = now
+        onEvent?(.spaceChanged)
+    }
 
     private func handleGlobalKeyEvent(
         type: NSEvent.EventType,
@@ -378,69 +742,7 @@ internal final class SystemEventsSensor {
             .caseInsensitiveCompare("Dark") == .orderedSame
     }
 
-    private static func readIsCapsLockOn() -> Bool {
-        readHardwareCapsLockState()
-            || CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
-            || NSEvent.modifierFlags.contains(.capsLock)
-    }
-
-    private static func readHardwareCapsLockState() -> Bool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
-        guard service != IO_OBJECT_NULL else {
-            return false
-        }
-        defer { IOObjectRelease(service) }
-
-        var connect: io_connect_t = IO_OBJECT_NULL
-        let openResult = IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connect)
-        guard openResult == KERN_SUCCESS, connect != IO_OBJECT_NULL else {
-            return false
-        }
-        defer { IOServiceClose(connect) }
-
-        var state = false
-        let lockResult = IOHIDGetModifierLockState(connect, Int32(kIOHIDCapsLockState), &state)
-        return lockResult == KERN_SUCCESS && state
-    }
-
-    private static func readHIDIdleSeconds() -> TimeInterval {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
-        if service != IO_OBJECT_NULL {
-            defer { IOObjectRelease(service) }
-            if let idleProperty = IORegistryEntryCreateCFProperty(
-                service,
-                "HIDIdleTime" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue(),
-               let number = idleProperty as? NSNumber {
-                let seconds = number.doubleValue / 1_000_000_000.0
-                if seconds.isFinite && seconds >= 0 {
-                    return seconds
-                }
-            }
-        }
-
-        let fallbackEventTypes: [CGEventType] = [
-            .mouseMoved,
-            .leftMouseDown,
-            .rightMouseDown,
-            .otherMouseDown,
-            .keyDown,
-            .flagsChanged,
-            .scrollWheel,
-            .tabletPointer
-        ]
-        var minimumIdle: TimeInterval?
-        for eventType in fallbackEventTypes {
-            let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
-            guard seconds.isFinite && seconds >= 0 else { continue }
-            minimumIdle = minimumIdle.map { min($0, seconds) } ?? seconds
-        }
-        return minimumIdle ?? 0
-    }
-
-    private static func readAudioVolumeAndMute() -> (volume: Float, isMuted: Bool) {
+    private nonisolated static func readDefaultOutputDeviceID() -> AudioDeviceID {
         var deviceAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -457,16 +759,21 @@ internal final class SystemEventsSensor {
             &deviceSize,
             &deviceID
         )
-        guard devStatus == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
-            return (0.5, false)
-        }
-
-        let volume = readVolumeScalar(for: deviceID) ?? 0.5
-        let isMuted = readMuteFlag(for: deviceID) ?? false
-        return (volume, isMuted)
+        return devStatus == noErr ? deviceID : AudioDeviceID(kAudioObjectUnknown)
     }
 
-    private static func readVolumeScalar(for deviceID: AudioDeviceID) -> Float? {
+    private nonisolated static func readAudioState(for deviceID: AudioDeviceID) -> AudioState {
+        let volume = readVolumeScalar(for: deviceID) ?? 0.5
+        let isMuted = readMuteFlag(for: deviceID) ?? false
+        let isRunning = readOutputRunningFlag(for: deviceID)
+        return AudioState(
+            volume: volume,
+            isMuted: isMuted,
+            isUniversalMediaPlaying: isRunning
+        )
+    }
+
+    private nonisolated static func readVolumeScalar(for deviceID: AudioDeviceID) -> Float? {
         var virtualAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             mScope: kAudioDevicePropertyScopeOutput,
@@ -504,7 +811,7 @@ internal final class SystemEventsSensor {
         return nil
     }
 
-    private static func readMuteFlag(for deviceID: AudioDeviceID) -> Bool? {
+    private nonisolated static func readMuteFlag(for deviceID: AudioDeviceID) -> Bool? {
         var muteAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioDevicePropertyScopeOutput,
@@ -520,7 +827,23 @@ internal final class SystemEventsSensor {
         return status == noErr ? (muted != 0) : nil
     }
 
-    private static func readFloat32Property(
+    private nonisolated static func readOutputRunningFlag(for deviceID: AudioDeviceID) -> Bool {
+        var runningAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &runningAddress) else {
+            return false
+        }
+
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &runningAddress, 0, nil, &size, &running)
+        return status == noErr && size >= UInt32(MemoryLayout<UInt32>.size) && running != 0
+    }
+
+    private nonisolated static func readFloat32Property(
         deviceID: AudioDeviceID,
         address: inout AudioObjectPropertyAddress
     ) -> Float? {

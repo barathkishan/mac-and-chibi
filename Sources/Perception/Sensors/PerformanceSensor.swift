@@ -1,8 +1,10 @@
 import Foundation
+import Darwin
 import Darwin.Mach
 import MacAndChibiCore
 
-/// Monitors overall CPU utilization via Mach host_processor_info and thermal state (S5, S6, S8).
+/// Monitors overall CPU utilization via Mach host_processor_info, thermal state (S5, S6, S8),
+/// and developer build completion cooldowns (S35).
 @MainActor
 internal final class PerformanceSensor {
     struct Snapshot: Sendable {
@@ -18,6 +20,11 @@ internal final class PerformanceSensor {
         let nice: UInt64
     }
 
+    private struct BuildToolMatch {
+        let name: String
+        let priority: Int
+    }
+
     var onEvent: ((MacEvent) -> Void)?
 
     private var previousTicks: [CoreTicks]?
@@ -31,6 +38,14 @@ internal final class PerformanceSensor {
     private var qualifiedHeavyDuration: TimeInterval = 0
     private var rampDownElapsedSeconds: TimeInterval = 0
 
+    // Tracks sustained dev-build load (>60% for >=8s) and detects cooldown below 20% (S35).
+    private var devBuildLoadSeconds: TimeInterval = 0
+    private var hasQualifiedDevBuild = false
+    private var qualifiedDevBuildDuration: TimeInterval = 0
+    private var devBuildRampDownSeconds: TimeInterval = 0
+    private var detectedBuildTool: BuildToolMatch?
+    private var lastBuildToolProbeAtLoadSeconds: TimeInterval = -10.0
+
     init() {
         previousTicks = Self.readCPUTicks()
     }
@@ -41,11 +56,13 @@ internal final class PerformanceSensor {
         lastCPUUsagePercent = 0
         sustainedHighCPUSeconds = 0
         resetHeavyTaskTracking()
+        resetDevBuildTracking()
     }
 
     func stop() {
         sustainedHighCPUSeconds = 0
         resetHeavyTaskTracking()
+        resetDevBuildTracking()
         lastSampleDate = nil
     }
 
@@ -58,6 +75,7 @@ internal final class PerformanceSensor {
             // Do not carry pre-sleep load streaks across a suspend gap.
             sustainedHighCPUSeconds = 0
             resetHeavyTaskTracking()
+            resetDevBuildTracking()
         }
 
         let cpuUsage = sampleCPUUsagePercent()
@@ -72,6 +90,9 @@ internal final class PerformanceSensor {
 
         // S8: >10s at >75% dropping down to <20%
         updateHeavyTaskState(cpuUsage: cpuUsage, dt: dt)
+
+        // S35: >=8s at >60% dropping down to <20% with an active dev build tool
+        updateDevBuildState(cpuUsage: cpuUsage, dt: dt)
 
         return Snapshot(
             cpuUsagePercent: cpuUsage,
@@ -112,6 +133,56 @@ internal final class PerformanceSensor {
         hasQualifiedHeavyTask = false
         qualifiedHeavyDuration = 0
         rampDownElapsedSeconds = 0
+    }
+
+    private func updateDevBuildState(cpuUsage: Double, dt: TimeInterval) {
+        if cpuUsage > 60.0 {
+            devBuildLoadSeconds += dt
+            devBuildRampDownSeconds = 0
+
+            // Probe active build tools during sustained high CPU so short-lived compilers are captured before exit.
+            if devBuildLoadSeconds >= 2.0,
+               (detectedBuildTool == nil || (devBuildLoadSeconds - lastBuildToolProbeAtLoadSeconds) >= 3.0) {
+                lastBuildToolProbeAtLoadSeconds = devBuildLoadSeconds
+                if let candidate = Self.detectActiveBuildTool() {
+                    if detectedBuildTool == nil || candidate.priority < detectedBuildTool!.priority {
+                        detectedBuildTool = candidate
+                    }
+                }
+            }
+
+            if devBuildLoadSeconds >= 8.0 {
+                hasQualifiedDevBuild = true
+                qualifiedDevBuildDuration = devBuildLoadSeconds
+            }
+        } else if cpuUsage < 20.0 {
+            if hasQualifiedDevBuild {
+                let completedDuration = qualifiedDevBuildDuration
+                let resolvedTool = detectedBuildTool?.name ?? Self.detectActiveBuildTool()?.name
+                resetDevBuildTracking()
+                if let resolvedTool {
+                    onEvent?(.devBuildFinished(toolName: resolvedTool, durationSeconds: completedDuration))
+                }
+            } else {
+                resetDevBuildTracking()
+            }
+        } else if hasQualifiedDevBuild {
+            devBuildRampDownSeconds += dt
+            if devBuildRampDownSeconds > 5.0 {
+                resetDevBuildTracking()
+            }
+        } else {
+            resetDevBuildTracking()
+        }
+    }
+
+    private func resetDevBuildTracking() {
+        devBuildLoadSeconds = 0
+        hasQualifiedDevBuild = false
+        qualifiedDevBuildDuration = 0
+        devBuildRampDownSeconds = 0
+        detectedBuildTool = nil
+        lastBuildToolProbeAtLoadSeconds = -10.0
     }
 
     private func sampleCPUUsagePercent() -> Double {
@@ -189,6 +260,77 @@ internal final class PerformanceSensor {
         }
 
         return ticks
+    }
+
+    /// S35: Permission-free process-table scan via Darwin proc_listpids/proc_name for active dev build tools.
+    private static func detectActiveBuildTool() -> BuildToolMatch? {
+        let estimatedBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard estimatedBytes > 0 else { return nil }
+
+        let pidStride = MemoryLayout<pid_t>.stride
+        let capacity = Int(estimatedBytes) / pidStride + 32
+        guard capacity > 0 else { return nil }
+
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let actualBytes = pids.withUnsafeMutableBytes { rawBuffer in
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, rawBuffer.baseAddress, Int32(rawBuffer.count))
+        }
+        guard actualBytes > 0 else { return nil }
+
+        let count = min(capacity, Int(actualBytes) / pidStride)
+        let nameBufferLength = Int(MAXCOMLEN) * 2
+        var nameBuffer = [UInt8](repeating: 0, count: nameBufferLength)
+        var bestMatch: BuildToolMatch?
+
+        for index in 0..<count {
+            let pid = pids[index]
+            guard pid > 0 else { continue }
+
+            nameBuffer[0] = 0
+            let length = proc_name(pid, &nameBuffer, UInt32(nameBufferLength - 1))
+            guard length > 0 else { continue }
+
+            let clampedLength = min(Int(length), nameBufferLength - 1)
+            let nameBytes = nameBuffer[..<clampedLength].prefix { $0 != 0 }
+            let processName = String(decoding: nameBytes, as: UTF8.self)
+            guard let candidate = matchBuildTool(processName: processName) else { continue }
+
+            if bestMatch == nil || candidate.priority < bestMatch!.priority {
+                bestMatch = candidate
+                if candidate.priority == 0 {
+                    break
+                }
+            }
+        }
+
+        return bestMatch
+    }
+
+    private static func matchBuildTool(processName: String) -> BuildToolMatch? {
+        let lower = processName.lowercased()
+        switch lower {
+        case "xcodebuild":
+            return BuildToolMatch(name: "xcodebuild", priority: 0)
+        case "swift", "swiftc", "swift-frontend", "swift-build", "swift-package", "swift-driver":
+            return BuildToolMatch(name: "swift", priority: 1)
+        case "cargo", "rustc":
+            return BuildToolMatch(name: "cargo", priority: 2)
+        case "clang", "clang++":
+            return BuildToolMatch(name: "clang", priority: 3)
+        case "npm":
+            return BuildToolMatch(name: "npm", priority: 4)
+        case "docker", "docker-buildx":
+            return BuildToolMatch(name: "docker", priority: 5)
+        case "node":
+            return BuildToolMatch(name: "node", priority: 6)
+        case "python", "python3":
+            return BuildToolMatch(name: "python", priority: 7)
+        default:
+            if lower.hasPrefix("python3.") {
+                return BuildToolMatch(name: "python", priority: 7)
+            }
+            return nil
+        }
     }
 
     private static func readThermalLevel() -> ThermalLevel {

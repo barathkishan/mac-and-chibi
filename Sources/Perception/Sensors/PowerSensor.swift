@@ -2,7 +2,8 @@ import Foundation
 import IOKit.ps
 import MacAndChibiCore
 
-/// Monitors battery capacity, AC charger state, and full-charge transitions via IOKit.ps (S1–S4).
+/// Monitors battery capacity, AC charger state, full-charge transitions via IOKit.ps (S1–S4),
+/// and Low Power Mode state via ProcessInfo (S31).
 @MainActor
 internal final class PowerSensor {
     private final class CallbackContext: @unchecked Sendable {
@@ -13,10 +14,11 @@ internal final class PowerSensor {
         }
     }
 
-    private final class RunLoopSourceHandle: @unchecked Sendable {
+    private final class CleanupHandle: @unchecked Sendable {
         private let lock = NSLock()
         private var source: CFRunLoopSource?
         private var retainedContext: UnsafeMutableRawPointer?
+        private var lowPowerObserver: NSObjectProtocol?
 
         func install(source: CFRunLoopSource, contextPointer: UnsafeMutableRawPointer) {
             lock.lock()
@@ -26,13 +28,30 @@ internal final class PowerSensor {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
 
+        func setLowPowerObserver(_ observer: NSObjectProtocol?) {
+            lock.lock()
+            let previous = lowPowerObserver
+            lowPowerObserver = observer
+            lock.unlock()
+
+            if let previous {
+                NotificationCenter.default.removeObserver(previous)
+            }
+        }
+
         func invalidate() {
             lock.lock()
             let currentSource = source
             let contextPointer = retainedContext
+            let currentObserver = lowPowerObserver
             source = nil
             retainedContext = nil
+            lowPowerObserver = nil
             lock.unlock()
+
+            if let currentObserver {
+                NotificationCenter.default.removeObserver(currentObserver)
+            }
 
             if let currentSource {
                 CFRunLoopSourceInvalidate(currentSource)
@@ -49,25 +68,38 @@ internal final class PowerSensor {
         }
     }
 
+    private static let staleCacheInterval: TimeInterval = 30.0
+
     var onEvent: ((MacEvent) -> Void)?
+    var onLowPowerModeChanged: ((Bool) -> Void)?
+
+    /// S31: Live macOS Low Power Mode flag.
+    var isLowPowerModeEnabled: Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     private var isRunning = false
     private var previousState: PowerState?
+    private var cachedState: PowerState?
+    private var lastUpdated: Date?
     private var notifiedFullForCurrentCycle = false
-    private let sourceHandle = RunLoopSourceHandle()
+    private let cleanupHandle = CleanupHandle()
 
     init() {}
 
     deinit {
-        sourceHandle.invalidate()
+        cleanupHandle.invalidate()
     }
 
     func start() {
         guard !isRunning else { return }
         isRunning = true
 
+        let now = Date()
         let baseline = Self.readSystemPowerState()
         previousState = baseline
+        cachedState = baseline
+        lastUpdated = now
         notifiedFullForCurrentCycle = baseline.hasBattery && baseline.isPluggedIn && baseline.percentage >= 100
 
         let context = CallbackContext(self)
@@ -76,30 +108,52 @@ internal final class PowerSensor {
             guard let rawContext else { return }
             let box = Unmanaged<CallbackContext>.fromOpaque(rawContext).takeUnretainedValue()
             Task { @MainActor in
-                box.sensor?.refreshState()
+                box.sensor?.refreshState(now: Date())
             }
         }
 
         if let runLoopSource = IOPSNotificationCreateRunLoopSource(callback, contextPointer)?.takeRetainedValue() {
-            sourceHandle.install(source: runLoopSource, contextPointer: contextPointer)
+            cleanupHandle.install(source: runLoopSource, contextPointer: contextPointer)
         } else {
             Unmanaged<CallbackContext>.fromOpaque(contextPointer).release()
         }
+
+        let powerStateObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                self.onLowPowerModeChanged?(isLowPower)
+            }
+        }
+        cleanupHandle.setLowPowerObserver(powerStateObserver)
     }
 
     func stop() {
         guard isRunning else { return }
         isRunning = false
-        sourceHandle.invalidate()
+        cleanupHandle.invalidate()
+        cachedState = nil
+        lastUpdated = nil
     }
 
-    func sample() -> PowerState {
-        refreshState()
+    func sample(now: Date = Date()) -> PowerState {
+        if let cachedState,
+           let lastUpdated,
+           now.timeIntervalSince(lastUpdated) <= Self.staleCacheInterval {
+            return cachedState
+        }
+        return refreshState(now: now)
     }
 
     @discardableResult
-    private func refreshState() -> PowerState {
+    private func refreshState(now: Date = Date()) -> PowerState {
         let current = Self.readSystemPowerState()
+        cachedState = current
+        lastUpdated = now
         defer { previousState = current }
 
         guard current.hasBattery else {

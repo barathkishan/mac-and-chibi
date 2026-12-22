@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-/// Screen edge side for wall interactions and parkour.
+/// Screen edge side for wall interactions and climbing.
 public enum ScreenSide: String, Sendable, Equatable, Codable {
     case left
     case right
@@ -23,9 +23,15 @@ public enum CompanionIntent: Sendable, Equatable {
     case wallJumpBounce(side: ScreenSide)
     case wallClimb(side: ScreenSide)
     case wallCling(side: ScreenSide)
+    case wallSlideDown(side: ScreenSide)
+    case climbWindowToRooftop(WindowInfo, side: ScreenSide)
     case menuBarHangPlay(x: CGFloat)
-    case rubberBounceHop(targetX: CGFloat)
-    case playfulStretch
+    case acrobaticHop(targetX: CGFloat)
+    case signatureFlourish
+    case recoverBreath
+    case selfRecharge
+    case braceWind
+    case quietCallMode
     case thrown
     case perchOnWindow(WindowInfo)
     case nap
@@ -62,7 +68,13 @@ public enum CompanionIntent: Sendable, Equatable {
     case reactCapsLockYelling
     case teaseCursor(target: CGPoint)
     case dodgeCursor(awayFrom: CGPoint)
-    case clipboardCaught
+    case processingDrop(kind: DropContentKind)
+    case clipboardCaught(kind: DropContentKind)
+    case agentNotification(needsInput: Bool)
+    case remoteServerHighLoad
+    case remoteServerPaused
+    case lateNightStreakNoticed
+    case celebrateMarathonSurvived
     case doubleClickReact
     case dangling
 }

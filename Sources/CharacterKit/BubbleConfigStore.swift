@@ -4,7 +4,7 @@ import Foundation
 import MacAndChibiCore
 
 /// Loads bundled character bubble phrases, merges per-key user overrides from Application Support,
-/// and live-reloads changes via `DispatchSource`.
+/// supports programmatic editing for Settings UI, and live-reloads external edits via `DispatchSource`.
 public final class BubbleConfigStore: @unchecked Sendable {
     public private(set) var userOverrideURL: URL
     public private(set) var lastLoadError: String?
@@ -15,31 +15,42 @@ public final class BubbleConfigStore: @unchecked Sendable {
     private let lock = NSLock()
     private let watchQueue = DispatchQueue(label: "com.macandchibi.bubbleConfigWatcher", qos: .utility)
 
+    private var allowLegacyFallback: Bool
     private var defaultConfigURL: URL?
     private var defaultPhrases: [String: [String]] = [:]
+    private var userOverrides: [String: [String]] = [:]
     private var mergedPhrases: [String: [String]] = [:]
     private var fileWatcher: DispatchSourceFileSystemObject?
     private var pendingWatchWorkItem: DispatchWorkItem?
     private var onReload: (@Sendable ([String: [String]]) -> Void)?
     private var isClosed = false
 
-    /// Default user-editable override path at `~/Library/Application Support/MacAndChibi/bubbles.json`
-    /// for Luffy, or `bubbles_<characterID>.json` for other character packs.
+    /// Default per-character user-editable override path at
+    /// `~/Library/Application Support/MacAndChibi/bubbles_<characterID>.json`
+    /// (or legacy `bubbles.json` when `preferLegacyDefaultFilename == true` or `characterID` is empty).
     public static func defaultUserConfigURL(
         characterID: String,
+        preferLegacyDefaultFilename: Bool = false,
         fileManager: FileManager = .default
     ) -> URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        let filename = characterID == "luffy" ? "bubbles.json" : "bubbles_\(characterID).json"
+        let sanitized = characterID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filename = (preferLegacyDefaultFilename || sanitized.isEmpty)
+            ? "bubbles.json"
+            : "bubbles_\(sanitized).json"
         return appSupport
             .appendingPathComponent("MacAndChibi", isDirectory: true)
             .appendingPathComponent(filename, isDirectory: false)
     }
 
-    /// Default user-editable override path at `~/Library/Application Support/MacAndChibi/bubbles.json`.
+    /// Legacy shared user-editable override path at `~/Library/Application Support/MacAndChibi/bubbles.json`.
     public static func defaultUserConfigURL(fileManager: FileManager = .default) -> URL {
-        defaultUserConfigURL(characterID: "luffy", fileManager: fileManager)
+        defaultUserConfigURL(
+            characterID: "",
+            preferLegacyDefaultFilename: true,
+            fileManager: fileManager
+        )
     }
 
     public convenience init(
@@ -62,13 +73,14 @@ public final class BubbleConfigStore: @unchecked Sendable {
     public init(
         defaultConfigURL: URL? = nil,
         overrideURL: URL? = nil,
-        characterID: String = "luffy",
+        characterID: String = "default",
         watchUserOverrides: Bool = true,
         fileManager: FileManager = .default,
         onReload: (@Sendable ([String: [String]]) -> Void)? = nil
     ) {
         self.defaultConfigURL = defaultConfigURL
         self.usesManagedDefaultPath = (overrideURL == nil)
+        self.allowLegacyFallback = (overrideURL == nil)
         self.userOverrideURL = (overrideURL ?? Self.defaultUserConfigURL(characterID: characterID, fileManager: fileManager)).standardizedFileURL
         self.watchUserOverrides = watchUserOverrides
         self.fileManager = fileManager
@@ -107,6 +119,7 @@ public final class BubbleConfigStore: @unchecked Sendable {
             let nextOverrideURL = Self.defaultUserConfigURL(characterID: pack.id, fileManager: fileManager).standardizedFileURL
             if nextOverrideURL != userOverrideURL {
                 userOverrideURL = nextOverrideURL
+                allowLegacyFallback = false
                 pendingWatchWorkItem?.cancel()
                 pendingWatchWorkItem = nil
                 oldWatcher = fileWatcher
@@ -118,21 +131,30 @@ public final class BubbleConfigStore: @unchecked Sendable {
         return setDefaultConfigURL(pack.defaultBubblesURL())
     }
 
-    /// Ensures `userOverrideURL` exists on disk (seeded from bundled defaults if missing) and starts watching it.
+    /// Ensures `userOverrideURL` exists on disk (seeded from existing legacy overrides or bundled defaults if missing)
+    /// and starts watching it.
     @discardableResult
     public func ensureEditableUserConfigExists() -> URL {
         lock.lock()
         let overrideURL = userOverrideURL
         let currentDefaultURL = defaultConfigURL
         let cachedDefaults = defaultPhrases
+        let cachedMerged = mergedPhrases
+        let hasOverrides = !userOverrides.isEmpty
         lock.unlock()
 
         if !fileManager.fileExists(atPath: overrideURL.path) {
-            writeDefaultsAtomically(
-                to: overrideURL,
-                defaultURL: currentDefaultURL,
-                cachedDefaults: cachedDefaults
-            )
+            if hasOverrides, let data = Self.encodePrettyJSON(cachedMerged) {
+                let parentDir = overrideURL.deletingLastPathComponent()
+                try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                try? data.write(to: overrideURL, options: .atomic)
+            } else {
+                writeDefaultsAtomically(
+                    to: overrideURL,
+                    defaultURL: currentDefaultURL,
+                    cachedDefaults: cachedDefaults
+                )
+            }
         } else {
             let parentDir = overrideURL.deletingLastPathComponent()
             try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -158,6 +180,7 @@ public final class BubbleConfigStore: @unchecked Sendable {
         pendingWatchWorkItem = nil
         let oldWatcher = fileWatcher
         fileWatcher = nil
+        userOverrides = [:]
         lastLoadError = nil
         lock.unlock()
 
@@ -205,7 +228,63 @@ public final class BubbleConfigStore: @unchecked Sendable {
         return snapshot
     }
 
-    /// Creates the editable user `bubbles.json` if needed and opens it in macOS's default editor.
+    /// Updates the in-memory phrase list for `key` (empty array explicitly silences `key`).
+    /// Call `saveUserOverrides()` to persist changes atomically to `userOverrideURL`.
+    public func setPhrases(_ phrases: [String], for key: String) {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+
+        let cleaned = phrases
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let callback: (@Sendable ([String: [String]]) -> Void)?
+        let mergedSnapshot: [String: [String]]
+
+        lock.lock()
+        userOverrides[trimmedKey] = cleaned
+        mergedPhrases[trimmedKey] = cleaned
+        mergedSnapshot = mergedPhrases
+        callback = onReload
+        lock.unlock()
+
+        callback?(mergedSnapshot)
+    }
+
+    /// Atomically persists the current merged bubble phrase overrides to `userOverrideURL`.
+    @discardableResult
+    public func saveUserOverrides() -> Bool {
+        lock.lock()
+        let overrideURL = userOverrideURL
+        let payload = mergedPhrases
+        lock.unlock()
+
+        let parentDir = overrideURL.deletingLastPathComponent()
+        do {
+            try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            guard let data = Self.encodePrettyJSON(payload) else {
+                lock.lock()
+                lastLoadError = "Failed to encode bubble overrides as JSON."
+                lock.unlock()
+                return false
+            }
+            try data.write(to: overrideURL, options: .atomic)
+            lock.lock()
+            lastLoadError = nil
+            if watchUserOverrides {
+                startWatchingIfNeededLocked()
+            }
+            lock.unlock()
+            return true
+        } catch {
+            lock.lock()
+            lastLoadError = "Failed to save \(overrideURL.lastPathComponent): \(error.localizedDescription)"
+            lock.unlock()
+            return false
+        }
+    }
+
+    /// Creates the editable user override file if needed and opens it in macOS's default editor.
     @discardableResult
     public func openUserConfigInDefaultEditor() -> Bool {
         let url = ensureEditableUserConfigExists()
@@ -220,32 +299,52 @@ public final class BubbleConfigStore: @unchecked Sendable {
         let currentDefaultURL = defaultConfigURL
         let previousDefaults = defaultPhrases
         let overrideURL = userOverrideURL
+        let canUseLegacy = usesManagedDefaultPath && allowLegacyFallback
         lock.unlock()
 
         let loadedDefaults = Self.loadDictionary(from: currentDefaultURL, fileManager: fileManager)
         let resolvedDefaults = loadedDefaults ?? (currentDefaultURL == nil ? [:] : previousDefaults)
 
-        let overrideExists = fileManager.fileExists(atPath: overrideURL.path)
-        let loadedOverrides = Self.loadDictionary(from: overrideURL, fileManager: fileManager)
+        let activeOverrideURL: URL
+        if fileManager.fileExists(atPath: overrideURL.path) {
+            activeOverrideURL = overrideURL
+        } else if canUseLegacy {
+            let legacyURL = Self.defaultUserConfigURL(fileManager: fileManager).standardizedFileURL
+            if legacyURL != overrideURL && fileManager.fileExists(atPath: legacyURL.path) {
+                activeOverrideURL = legacyURL
+            } else {
+                activeOverrideURL = overrideURL
+            }
+        } else {
+            activeOverrideURL = overrideURL
+        }
+
+        let overrideExists = fileManager.fileExists(atPath: activeOverrideURL.path)
+        let loadedOverrides = Self.loadDictionary(from: activeOverrideURL, fileManager: fileManager)
 
         var merged = resolvedDefaults
+        let resolvedOverrides: [String: [String]]
         let reloadError: String?
         if let loadedOverrides {
+            resolvedOverrides = loadedOverrides
             for (key, phrases) in loadedOverrides {
                 merged[key] = phrases
             }
             reloadError = nil
         } else if overrideExists {
             // Preserve valid defaults when the user is mid-edit or has temporarily invalid JSON.
+            resolvedOverrides = [:]
             merged = resolvedDefaults
-            reloadError = "Invalid JSON in \(overrideURL.lastPathComponent); using defaults."
+            reloadError = "Invalid JSON in \(activeOverrideURL.lastPathComponent); using defaults."
         } else {
+            resolvedOverrides = [:]
             reloadError = nil
         }
 
         let callback: (@Sendable ([String: [String]]) -> Void)?
         lock.lock()
         defaultPhrases = resolvedDefaults
+        userOverrides = resolvedOverrides
         mergedPhrases = merged
         lastLoadError = reloadError
         if watchUserOverrides {

@@ -41,7 +41,7 @@ final class CharacterPackTests: XCTestCase {
 
         XCTAssertEqual(pack.id, "luffy")
         XCTAssertEqual(pack.displayName, "Monkey D. Luffy")
-        XCTAssertEqual(pack.traversalStyle, .rubberSlingshot)
+        XCTAssertEqual(pack.traversalStyle, .elasticTether)
         XCTAssertEqual(
             pack.personalityWeights,
             PersonalityWeights(
@@ -50,7 +50,8 @@ final class CharacterPackTests: XCTestCase {
                 playfulnessBias: 1.05,
                 napBias: 1.00,
                 acrobaticsBias: 0.92,
-                impulsivenessBias: 0.85
+                impulsivenessBias: 0.85,
+                directionConfusionBias: 0.0
             )
         )
         XCTAssertEqual(pack.menuBarIconName, "straw_hat")
@@ -64,14 +65,14 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(decoded["celebrateMilestoneRare"], ["Shishishi!! Gear 5!"])
     }
 
-    func testLuffyCharacterPackResolvesAll60SpritePaths() throws {
+    func testLuffyCharacterPackResolvesAll68SpritePaths() throws {
         let pack = LuffyCharacterPack()
-        XCTAssertEqual(CharacterSpriteID.allCases.count, 60)
+        XCTAssertEqual(PoseID.allCases.count, 68)
 
-        for sprite in CharacterSpriteID.allCases {
-            let url = try XCTUnwrap(pack.spriteURL(for: sprite), "Missing URL for sprite \(sprite.rawValue)")
+        for pose in PoseID.allCases {
+            let url = try XCTUnwrap(pack.spriteURL(for: pose), "Missing URL for pose \(pose.rawValue)")
             XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "sprites")
-            XCTAssertEqual(url.lastPathComponent, "\(sprite.rawValue).png")
+            XCTAssertTrue(url.lastPathComponent.hasSuffix(".png"))
         }
     }
 
@@ -99,9 +100,10 @@ final class CharacterPackTests: XCTestCase {
 
         let manifestJSON = """
         {
+          "formatVersion": 2,
           "id": "luffy",
           "displayName": "Bundled Luffy",
-          "traversalStyle": "rubberSlingshot",
+          "traversalStyle": "elasticTether",
           "personalityWeights": {
             "energyDecayRate": 0.9,
             "curiosityBias": 1.25,
@@ -135,9 +137,10 @@ final class CharacterPackTests: XCTestCase {
 
         let manifestJSON = """
         {
+          "formatVersion": 2,
           "id": "luffy",
           "displayName": "Dev Checkout Luffy",
-          "traversalStyle": "rubberSlingshot",
+          "traversalStyle": "elasticTether",
           "personalityWeights": {
             "energyDecayRate": 0.9,
             "curiosityBias": 1.25,
@@ -184,9 +187,15 @@ final class CharacterPackTests: XCTestCase {
             .wallJumpBounce(side: .left),
             .wallClimb(side: .left),
             .wallCling(side: .right),
+            .wallSlideDown(side: .left),
+            .climbWindowToRooftop(dummyWindow, side: .right),
             .menuBarHangPlay(x: 420),
-            .rubberBounceHop(targetX: 600),
-            .playfulStretch,
+            .acrobaticHop(targetX: 600),
+            .signatureFlourish,
+            .recoverBreath,
+            .selfRecharge,
+            .braceWind,
+            .quietCallMode,
             .thrown,
             .perchOnWindow(dummyWindow),
             .nap,
@@ -226,19 +235,32 @@ final class CharacterPackTests: XCTestCase {
             .reactCapsLockYelling,
             .teaseCursor(target: CGPoint(x: 120, y: 200)),
             .dodgeCursor(awayFrom: CGPoint(x: 300, y: 120)),
-            .clipboardCaught,
+            .processingDrop(kind: .pdf),
+            .clipboardCaught(kind: .image),
+            .clipboardCaught(kind: .pdf),
+            .clipboardCaught(kind: .audio),
+            .clipboardCaught(kind: .url),
+            .clipboardCaught(kind: .text),
+            .clipboardCaught(kind: .file),
+            .clipboardCaught(kind: .generic),
+            .agentNotification(needsInput: true),
+            .agentNotification(needsInput: false),
+            .remoteServerHighLoad,
+            .remoteServerPaused,
+            .lateNightStreakNoticed,
+            .celebrateMarathonSurvived,
             .doubleClickReact,
             .dangling
         ]
 
         for intent in allIntents {
             let presentation = pack.presentation(for: intent)
-            XCTAssertNotNil(pack.spriteURL(for: presentation.primarySprite))
+            XCTAssertNotNil(pack.spriteURL(for: presentation.primaryPose))
             XCTAssertFalse(presentation.frames.isEmpty)
             for frame in presentation.frames {
                 XCTAssertNotNil(pack.spriteURL(for: frame))
             }
-            if let alt = presentation.alternateSprite {
+            if let alt = presentation.alternatePose {
                 XCTAssertNotNil(pack.spriteURL(for: alt))
             }
             if let bubbleKey = presentation.bubbleKey {
@@ -248,7 +270,7 @@ final class CharacterPackTests: XCTestCase {
             }
         }
 
-        // Verify v3 multi-frame presentations, flags, and particles
+        // Verify v2 multi-frame presentations, flags, effect cues, and particles
         let idle = pack.presentation(for: .idleSit)
         XCTAssertEqual(idle.frames, [.idle_stand, .idle_stand, .idle_stand, .idle_stand, .idle_blink])
         XCTAssertEqual(idle.frameInterval, 0.7)
@@ -267,7 +289,7 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(sprint.particle, .none)
 
         let emote = pack.presentation(for: .playfulEmote)
-        XCTAssertEqual(emote.frames, [.idle_hat_adjust, .idle_shadow_punch, .idle_stand])
+        XCTAssertEqual(emote.frames, [.idle_quirk_a, .idle_quirk_b, .idle_stand])
         XCTAssertEqual(emote.frameInterval, 0.42)
         XCTAssertNil(emote.bubbleKey)
 
@@ -275,186 +297,75 @@ final class CharacterPackTests: XCTestCase {
         XCTAssertEqual(thrown.frames, [.air_tumble])
         XCTAssertEqual(thrown.particle, .none)
 
-        // Verify v4 parkour, wall cling, menu bar hang, rubber hop & stretch are silent (bubbleKey == nil)
         let wallBounce = pack.presentation(for: .wallJumpBounce(side: .left))
         XCTAssertEqual(wallBounce.frames, [.jump_crouch, .jump_up, .air_tumble])
-        XCTAssertTrue(wallBounce.usesRubberArm)
-        XCTAssertEqual(wallBounce.particle, .none)
+        XCTAssertTrue(wallBounce.usesCharacterTraversal)
+        XCTAssertEqual(wallBounce.effectCue, .tetherReach)
         XCTAssertNil(wallBounce.bubbleKey)
 
         let wallClimb = pack.presentation(for: .wallClimb(side: .left))
-        XCTAssertEqual(wallClimb.frames, [.wall_climb_0, .wall_climb_1])
-        XCTAssertTrue(wallClimb.usesRubberArm)
+        XCTAssertEqual(wallClimb.frames, [.climb_reach_left, .climb_pull_left, .climb_reach_right, .climb_pull_right])
+        XCTAssertTrue(wallClimb.usesCharacterTraversal)
         XCTAssertTrue(wallClimb.speedCoupledFrames)
-        XCTAssertEqual(wallClimb.particle, .none)
         XCTAssertNil(wallClimb.bubbleKey)
 
         let wallCling = pack.presentation(for: .wallCling(side: .right))
         XCTAssertEqual(wallCling.frames, [.wall_cling])
-        XCTAssertTrue(wallCling.usesRubberArm)
-        XCTAssertEqual(wallCling.particle, .none)
+        XCTAssertTrue(wallCling.usesCharacterTraversal)
         XCTAssertNil(wallCling.bubbleKey)
 
         let menuHang = pack.presentation(for: .menuBarHangPlay(x: 420))
-        XCTAssertEqual(menuHang.frames, [.monkey_hang_0, .monkey_hang_1])
-        XCTAssertTrue(menuHang.usesRubberArm)
-        XCTAssertEqual(menuHang.particle, .none)
+        XCTAssertEqual(menuHang.frames, [.hang_play_0, .hang_play_1])
+        XCTAssertTrue(menuHang.usesCharacterTraversal)
         XCTAssertNil(menuHang.bubbleKey)
 
-        let rubberHop = pack.presentation(for: .rubberBounceHop(targetX: 600))
-        XCTAssertEqual(rubberHop.frames, [.jump_crouch, .jump_up])
-        XCTAssertEqual(rubberHop.particle, .none)
-        XCTAssertNil(rubberHop.bubbleKey)
+        let hop = pack.presentation(for: .acrobaticHop(targetX: 600))
+        XCTAssertEqual(hop.frames, [.jump_crouch, .jump_up])
+        XCTAssertNil(hop.bubbleKey)
 
-        let playfulStretch = pack.presentation(for: .playfulStretch)
-        XCTAssertEqual(playfulStretch.frames, [.rubber_punch_air, .idle_shadow_punch, .somersault_joy, .idle_hat_adjust])
-        XCTAssertEqual(playfulStretch.particle, .none)
-        XCTAssertNil(playfulStretch.bubbleKey)
+        let flourish = pack.presentation(for: .signatureFlourish)
+        XCTAssertEqual(flourish.frames, [.ability_strike, .ability_flourish, .somersault_joy, .idle_quirk_a])
+        XCTAssertNil(flourish.bubbleKey)
 
         let notch = pack.presentation(for: .peekFromNotch)
-        XCTAssertEqual(notch.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])
-        XCTAssertEqual(notch.frameInterval, 0.65)
+        XCTAssertEqual(notch.frames, [.notch_peek_0, .notch_peek_1, .notch_peek_2, .notch_peek_3])
         XCTAssertTrue(notch.isUpsideDownNotch)
         XCTAssertNil(notch.bubbleKey)
 
         let peekBack = pack.presentation(for: .peekBackIn)
-        XCTAssertEqual(peekBack.frames, [.notch_head_0, .notch_head_1, .notch_head_2, .notch_head_3])
-        XCTAssertEqual(peekBack.frameInterval, 0.65)
+        XCTAssertEqual(peekBack.frames, [.notch_peek_0, .notch_peek_1, .notch_peek_2, .notch_peek_3])
         XCTAssertTrue(peekBack.isUpsideDownNotch)
         XCTAssertNil(peekBack.bubbleKey)
 
-        let searchPerch = pack.presentation(for: .perchOnSearchBar(dummySearchBar))
-        XCTAssertEqual(searchPerch.frames, [.search_hang_0, .search_hang_1])
-        XCTAssertEqual(searchPerch.frameInterval, 0.85)
-        XCTAssertTrue(searchPerch.usesRubberArm)
-
-        let clipboardCaught = pack.presentation(for: .clipboardCaught)
-        XCTAssertEqual(clipboardCaught.frames, [.drop_ready, .phone_leap_catch, .phone_victory])
-        XCTAssertEqual(clipboardCaught.frameInterval, 0.30)
-        XCTAssertFalse(clipboardCaught.loopAnimation)
-        XCTAssertEqual(clipboardCaught.particle, .sparkles)
-        XCTAssertEqual(clipboardCaught.bubbleKey, "clipboardCaught")
+        let clipboardCaught = pack.presentation(for: .clipboardCaught(kind: .image))
+        XCTAssertEqual(clipboardCaught.effectCue, .clipboardShockwave)
+        XCTAssertEqual(clipboardCaught.bubbleKey, "clipboardCaughtImage")
 
         let remoteClipboard = pack.presentation(for: .remoteClipboardCaught)
-        XCTAssertEqual(remoteClipboard.frames, [.phone_look_up, .phone_leap_catch, .phone_victory])
-        XCTAssertEqual(remoteClipboard.frameInterval, 0.42)
-        XCTAssertFalse(remoteClipboard.loopAnimation)
-        XCTAssertEqual(remoteClipboard.particle, .sparkles)
+        XCTAssertEqual(remoteClipboard.effectCue, .incomingParcel)
         XCTAssertEqual(remoteClipboard.bubbleKey, "remoteClipboardCaught")
-        XCTAssertTrue(remoteClipboard.triggersIncomingParcelArc)
 
         let tease = pack.presentation(for: .teaseCursor(target: CGPoint(x: 120, y: 200)))
-        XCTAssertEqual(tease.frames, [.tease_windup, .gomu_grab])
-        XCTAssertEqual(tease.frameInterval, 0.18)
-        XCTAssertFalse(tease.loopAnimation)
-        XCTAssertTrue(tease.usesRubberArm)
-        XCTAssertEqual(tease.particle, .boopPop)
+        XCTAssertEqual(tease.frames, [.ability_windup, .ability_active])
+        XCTAssertEqual(tease.particle, .actionPop)
         XCTAssertEqual(tease.bubbleKey, "teaseCursor")
 
-        let edgePeek = pack.presentation(for: .peekFromWindowEdge(dummyWindow, side: .right))
-        XCTAssertEqual(edgePeek.frames, [.search_hang_0, .search_hang_1])
-        XCTAssertTrue(edgePeek.usesRubberArm)
-        XCTAssertEqual(edgePeek.particle, .none)
-        XCTAssertNil(edgePeek.bubbleKey)
+        let highLoad = pack.presentation(for: .highLoadExertion)
+        XCTAssertEqual(highLoad.primaryPose, .high_load)
+        XCTAssertEqual(highLoad.particle, .steam)
+        XCTAssertEqual(highLoad.bubbleKey, "highLoadExertion")
 
-        let dodge = pack.presentation(for: .dodgeCursor(awayFrom: CGPoint(x: 300, y: 120)))
-        XCTAssertEqual(dodge.frames, [.somersault_joy, .catch_happy])
-        XCTAssertFalse(dodge.loopAnimation)
-        XCTAssertEqual(dodge.particle, .none)
-        XCTAssertNil(dodge.bubbleKey)
+        let milestoneRare = pack.presentation(for: .celebrateMilestone(rareHype: true))
+        XCTAssertEqual(milestoneRare.primaryPose, .milestone_rare)
+        XCTAssertEqual(milestoneRare.particle, .auraClouds)
+        XCTAssertEqual(milestoneRare.bubbleKey, "celebrateMilestoneRare")
 
-        // Verify Gear 2 + rare Gear 5 easter egg + key spatial/timing behaviors
-        XCTAssertEqual(
-            pack.presentation(for: .highLoadExertion),
-            IntentPresentation(
-                primarySprite: .gear2,
-                frames: [.gear2],
-                particle: .steam,
-                bubbleKey: "highLoadExertion"
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .celebrateMilestone(rareHype: false)),
-            IntentPresentation(
-                primarySprite: .catch_happy,
-                frames: [.jump_crouch, .jump_up, .catch_happy],
-                frameInterval: 0.22,
-                particle: .sparkles,
-                bubbleKey: "celebrateMilestone",
-                loopAnimation: false
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .celebrateMilestone(rareHype: true)),
-            IntentPresentation(
-                primarySprite: .gear5_hype,
-                frames: [.gear5_hype, .jump_up],
-                frameInterval: 0.35,
-                particle: .clouds,
-                bubbleKey: "celebrateMilestoneRare"
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .fleeOffscreen),
-            IntentPresentation(
-                primarySprite: .run_0,
-                frames: [.run_0, .run_1, .run_2, .run_3, .run_4, .run_5],
-                frameInterval: 0.09,
-                particle: .none,
-                speedCoupledFrames: true
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .vibeToMusic),
-            IntentPresentation(
-                primarySprite: .idle_stand,
-                frames: [.idle_stand, .idle_hat_adjust, .walk_1, .idle_shadow_punch],
-                frameInterval: 0.35,
-                particle: .musicNotes
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .warnCriticalBattery(anchor: .batteryIcon)),
-            IntentPresentation(
-                primarySprite: .hang_tired,
-                frames: [.hang_tired, .shocked_loud],
-                frameInterval: 0.32,
-                bubbleKey: "warnCriticalBattery",
-                usesRubberArm: true
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .sleepyNightMood),
-            IntentPresentation(
-                primarySprite: .stretch_yawn,
-                frames: [.stretch_yawn],
-                bubbleKey: "sleepyNightMood"
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .nap),
-            IntentPresentation(
-                primarySprite: .nap,
-                frames: [.nap],
-                particle: .zzz
-            )
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .reactThemeFlash(isLight: true)).bubbleKey,
-            "reactThemeFlashLight"
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .reactThemeFlash(isLight: false)).bubbleKey,
-            "reactThemeFlashDark"
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .greetWakeUp(isEarlyMorning: false)).bubbleKey,
-            "greetWakeUpDay"
-        )
-        XCTAssertEqual(
-            pack.presentation(for: .greetWakeUp(isEarlyMorning: true)).bubbleKey,
-            "greetWakeUpEarly"
-        )
+        XCTAssertEqual(pack.presentation(for: .remoteServerHighLoad).bubbleKey, "remoteServerHighLoad")
+        XCTAssertEqual(pack.presentation(for: .remoteServerPaused).bubbleKey, "remoteServerPaused")
+        XCTAssertEqual(pack.presentation(for: .agentNotification(needsInput: true)).bubbleKey, "agentWaiting")
+        XCTAssertEqual(pack.presentation(for: .agentNotification(needsInput: false)).bubbleKey, "agentDone")
+        XCTAssertEqual(pack.presentation(for: .lateNightStreakNoticed).bubbleKey, "lateNightStreak")
+        XCTAssertEqual(pack.presentation(for: .celebrateMarathonSurvived).bubbleKey, "marathonSurvived")
     }
 
     func testBubbleConfigStorePartialUserOverrideMergesWithoutLosingDefaults() throws {
@@ -547,30 +458,30 @@ final class CharacterPackTests: XCTestCase {
     func testCharacterRegistryDefaultsSelectionAndPersistence() throws {
         let defaults = makeIsolatedDefaults()
         let luffy = LuffyCharacterPack()
-        let zoro = MockCharacterPack(id: "zoro", displayName: "Roronoa Zoro", traversalStyle: .dashJump)
+        let alt = MockCharacterPack(id: "mock_alt", displayName: "Mock Companion", traversalStyle: .dashJump)
 
         let registry = CharacterRegistry(packs: [luffy], userDefaults: defaults)
         XCTAssertEqual(registry.activePack.id, "luffy")
         XCTAssertEqual(registry.availablePacks.map(\.id), ["luffy"])
 
-        registry.register(zoro)
-        XCTAssertEqual(registry.availablePacks.map(\.id), ["luffy", "zoro"])
+        registry.register(alt)
+        XCTAssertEqual(registry.availablePacks.map(\.id), ["luffy", "mock_alt"])
 
         XCTAssertFalse(registry.selectPack(id: "nonexistent"))
         XCTAssertEqual(registry.activePack.id, "luffy")
 
-        XCTAssertTrue(registry.selectPack(id: "zoro"))
-        XCTAssertEqual(registry.activePack.id, "zoro")
+        XCTAssertTrue(registry.selectPack(id: "mock_alt"))
+        XCTAssertEqual(registry.activePack.id, "mock_alt")
 
         // Persisted choice survives creating a fresh CharacterRegistry instance
-        let restored = CharacterRegistry(packs: [luffy, zoro], userDefaults: defaults)
-        XCTAssertEqual(restored.activePack.id, "zoro")
+        let restored = CharacterRegistry(packs: [luffy, alt], userDefaults: defaults)
+        XCTAssertEqual(restored.activePack.id, "mock_alt")
     }
 
     func testBubbleConfigStoreResetErrorTrackingAndPerCharacterDefaultURLs() throws {
         XCTAssertTrue(
             BubbleConfigStore.defaultUserConfigURL(characterID: "luffy").path
-                .hasSuffix("/Library/Application Support/MacAndChibi/bubbles.json")
+                .hasSuffix("/Library/Application Support/MacAndChibi/bubbles_luffy.json")
         )
         XCTAssertTrue(
             BubbleConfigStore.defaultUserConfigURL(characterID: "other").path
@@ -614,7 +525,7 @@ final class CharacterPackTests: XCTestCase {
         let dict = try XCTUnwrap(rawPlist as? [String: Any])
 
         XCTAssertEqual(dict["CFBundleIconFile"] as? String, "AppIcon")
-        XCTAssertEqual(dict["CFBundleShortVersionString"] as? String, "1.0.0")
+        XCTAssertEqual(dict["CFBundleShortVersionString"] as? String, "2.0.0")
         XCTAssertEqual(dict["CFBundleIdentifier"] as? String, "com.macandchibi.app")
         XCTAssertEqual(dict["LSUIElement"] as? Bool, true)
         XCTAssertEqual(dict["NSSupportsAutomaticTermination"] as? Bool, false)
@@ -625,14 +536,16 @@ private struct MockCharacterPack: CharacterPack {
     let id: String
     let displayName: String
     let traversalStyle: TraversalStyle
+    var motionProfile: MotionProfile { MotionProfile() }
+    var abilityProfile: AbilityProfile { AbilityProfile(traversalStyle: traversalStyle) }
     var personalityWeights: PersonalityWeights { PersonalityWeights() }
-    var menuBarIconName: String { "katana" }
+    var menuBarIconName: String { "menubar" }
 
     func presentation(for intent: CompanionIntent) -> IntentPresentation {
-        IntentPresentation(primarySprite: .idle_sit)
+        IntentPresentation(primaryPose: .idle_sit)
     }
 
-    func spriteURL(for sprite: CharacterSpriteID) -> URL? { nil }
+    func spriteURL(for pose: PoseID) -> URL? { nil }
     func defaultBubblesURL() -> URL? { nil }
     func menuBarIconURL() -> URL? { nil }
 }

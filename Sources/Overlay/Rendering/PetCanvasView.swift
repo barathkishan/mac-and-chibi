@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import QuartzCore
 import UniformTypeIdentifiers
 import MacAndChibiCore
@@ -205,16 +206,38 @@ public struct ThrowVelocityTracker: Sendable {
     }
 }
 
-/// Crisp pixel-art companion canvas handling strict interaction rules (hover,
-/// double-click, drag — ignoring single clicks) and instant Drop-to-Clipboard.
+/// GPU-accelerated CALayer companion canvas handling crisp nearest-neighbor sprite rendering,
+/// hardware CABasicAnimation idle breathing, strict interaction rules (hover, double-click,
+/// drag — ignoring single clicks), and zero-history typed Drop-to-Clipboard.
 @MainActor
 public final class PetCanvasView: NSView {
+    // MARK: - GPU Layers
+
+    public let spriteLayer: CALayer = CALayer()
+    private let dropOuterRingLayer: CAShapeLayer = CAShapeLayer()
+    private let dropInnerRingLayer: CAShapeLayer = CAShapeLayer()
+
+    private static let idleBreathingAnimationKey = "MacAndChibi.idleBreathing"
+    private static let fallbackBadgeImage: CGImage? = makeFallbackBadgeImage()
+
     // MARK: - Visual State
 
     public var image: NSImage? {
         didSet {
             if image !== oldValue {
-                needsDisplay = true
+                let extracted = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                let size = image?.size ?? .zero
+                setSpriteContents(cgImage: extracted, logicalSize: size)
+            }
+        }
+    }
+
+    public var cgImage: CGImage? {
+        get { currentCGImage }
+        set {
+            if newValue !== currentCGImage {
+                let size = newValue.map { CGSize(width: $0.width, height: $0.height) } ?? .zero
+                setSpriteContents(cgImage: newValue, logicalSize: size)
             }
         }
     }
@@ -222,15 +245,19 @@ public final class PetCanvasView: NSView {
     public var facingRight: Bool = true {
         didSet {
             if facingRight != oldValue {
-                needsDisplay = true
+                syncSpriteLayer()
+                if isIdleBreathingEnabled {
+                    installIdleBreathingAnimation()
+                }
             }
         }
     }
 
     public var characterSize: CGFloat = 68 {
         didSet {
-            if characterSize != oldValue {
-                needsDisplay = true
+            if abs(characterSize - oldValue) > 0.01 {
+                syncSpriteLayer()
+                syncDropHighlightLayers()
             }
         }
     }
@@ -238,7 +265,7 @@ public final class PetCanvasView: NSView {
     public var scaleX: CGFloat = 1.0 {
         didSet {
             if abs(scaleX - oldValue) > 0.0005 {
-                needsDisplay = true
+                syncSpriteTransformOnly()
             }
         }
     }
@@ -246,7 +273,7 @@ public final class PetCanvasView: NSView {
     public var scaleY: CGFloat = 1.0 {
         didSet {
             if abs(scaleY - oldValue) > 0.0005 {
-                needsDisplay = true
+                syncSpriteTransformOnly()
             }
         }
     }
@@ -254,7 +281,7 @@ public final class PetCanvasView: NSView {
     public var rotationRadians: CGFloat = 0.0 {
         didSet {
             if abs(rotationRadians - oldValue) > 0.0005 {
-                needsDisplay = true
+                syncSpriteLayer()
             }
         }
     }
@@ -262,7 +289,7 @@ public final class PetCanvasView: NSView {
     public var verticalOffset: CGFloat = 0.0 {
         didSet {
             if abs(verticalOffset - oldValue) > 0.05 {
-                needsDisplay = true
+                syncSpriteLayer()
             }
         }
     }
@@ -270,12 +297,13 @@ public final class PetCanvasView: NSView {
     public var isTopAnchored: Bool = false {
         didSet {
             if isTopAnchored != oldValue {
-                needsDisplay = true
+                syncSpriteLayer()
             }
         }
     }
 
     public private(set) var isDragHoveringContent: Bool = false
+    public private(set) var isIdleBreathingEnabled: Bool = false
 
     // MARK: - Callbacks
 
@@ -287,9 +315,15 @@ public final class PetCanvasView: NSView {
     public var onDragEnded: ((CGPoint, CGVector) -> Void)?
     public var onDragHoverChanged: ((Bool) -> Void)?
     public var onBeforePasteboardWrite: (() -> Void)?
-    public var onContentDroppedToClipboard: (() -> Void)?
+    public var onContentDroppedToClipboard: ((DropContentKind) -> Void)?
+    /// Fires with the full ephemeral DropPayload (when wired, handles Drop-to-Do routing or local clipboard).
+    public var onDropPayloadReceived: ((DropPayload) -> Void)?
 
-    // MARK: - Interaction Tracking
+    // MARK: - Private Layer & Interaction State
+
+    private var currentCGImage: CGImage?
+    private var currentImageSize: CGSize = .zero
+    private var breathingFacingRight: Bool = true
 
     private var trackingArea: NSTrackingArea?
     private var mouseDownScreenPoint: CGPoint = .zero
@@ -302,6 +336,9 @@ public final class PetCanvasView: NSView {
     private static let dragThreshold: CGFloat = 4.0
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif"
+    ]
+    private static let audioExtensions: Set<String> = [
+        "m4a", "mp3", "wav", "ogg", "flac", "webm", "aac", "aiff", "caf", "opus"
     ]
 
     // MARK: - Init
@@ -318,86 +355,219 @@ public final class PetCanvasView: NSView {
 
     private func configureView() {
         wantsLayer = true
-        layer?.magnificationFilter = .nearest
-        layer?.minificationFilter = .nearest
+        layerContentsRedrawPolicy = .never
         layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+
+        let noActions: [String: CAAction] = [
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "frame": NSNull(),
+            "transform": NSNull(),
+            "anchorPoint": NSNull(),
+            "contents": NSNull(),
+            "hidden": NSNull(),
+            "opacity": NSNull(),
+            "path": NSNull()
+        ]
+
+        dropOuterRingLayer.fillColor = nil
+        dropOuterRingLayer.strokeColor = NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.28, alpha: 0.28).cgColor
+        dropOuterRingLayer.lineWidth = 4.5
+        dropOuterRingLayer.isHidden = true
+        dropOuterRingLayer.zPosition = 5
+        dropOuterRingLayer.actions = noActions
+
+        dropInnerRingLayer.fillColor = nil
+        dropInnerRingLayer.strokeColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.36, alpha: 0.88).cgColor
+        dropInnerRingLayer.lineWidth = 1.8
+        dropInnerRingLayer.isHidden = true
+        dropInnerRingLayer.zPosition = 6
+        dropInnerRingLayer.actions = noActions
+
+        spriteLayer.magnificationFilter = .nearest
+        spriteLayer.minificationFilter = .nearest
+        spriteLayer.contentsGravity = .resize
+        spriteLayer.backgroundColor = NSColor.clear.cgColor
+        spriteLayer.zPosition = 10
+        spriteLayer.contents = Self.fallbackBadgeImage
+        spriteLayer.actions = noActions
+
+        if let rootLayer = layer {
+            rootLayer.addSublayer(dropOuterRingLayer)
+            rootLayer.addSublayer(dropInnerRingLayer)
+            rootLayer.addSublayer(spriteLayer)
+        }
+
         registerForDraggedTypes([.fileURL, .tiff, .png, .string, .URL])
+        syncSpriteLayer()
+        syncDropHighlightLayers()
     }
 
     public override var isOpaque: Bool { false }
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        // Allow immediate dragging / double-clicking without requiring an activation click.
         true
     }
 
-    public func cancelHoverTracking() {
-        // Global 60 FPS hover dwell tracking is handled by PetOverlayController.
+    public override func layout() {
+        super.layout()
+        syncSpriteLayer()
+        syncDropHighlightLayers()
     }
 
-    // MARK: - Drawing
+    public func cancelHoverTracking() {
+        // Global hover dwell tracking is coordinated by PetOverlayController.
+    }
 
-    public override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+    /// Directly assigns a cached `CGImage` without re-bridging through `NSImage`.
+    public func setSpriteContents(cgImage: CGImage?, logicalSize: CGSize? = nil) {
+        let resolvedSize: CGSize
+        if let logicalSize, logicalSize.width > 0, logicalSize.height > 0 {
+            resolvedSize = logicalSize
+        } else if let cgImage {
+            resolvedSize = CGSize(width: cgImage.width, height: cgImage.height)
+        } else {
+            resolvedSize = CGSize(width: characterSize, height: characterSize)
+        }
 
-        guard let context = NSGraphicsContext.current else { return }
-        context.saveGraphicsState()
-        defer { context.restoreGraphicsState() }
+        let contentChanged = (cgImage !== currentCGImage)
+        let sizeChanged = abs(resolvedSize.width - currentImageSize.width) > 0.5
+            || abs(resolvedSize.height - currentImageSize.height) > 0.5
+        guard contentChanged || sizeChanged else { return }
 
+        currentCGImage = cgImage
+        currentImageSize = resolvedSize
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.contents = cgImage ?? Self.fallbackBadgeImage
+        CATransaction.commit()
+        syncSpriteLayer()
+    }
+
+    /// Enables or disables zero-CPU-wakeup hardware GPU breathing via `CABasicAnimation`
+    /// on `spriteLayer.transform` while the companion is calm/idle.
+    public func setIdleBreathingEnabled(_ enabled: Bool) {
+        if enabled {
+            if isIdleBreathingEnabled && breathingFacingRight == facingRight
+                && spriteLayer.animation(forKey: Self.idleBreathingAnimationKey) != nil {
+                return
+            }
+            isIdleBreathingEnabled = true
+            breathingFacingRight = facingRight
+            installIdleBreathingAnimation()
+        } else {
+            guard isIdleBreathingEnabled || spriteLayer.animation(forKey: Self.idleBreathingAnimationKey) != nil else {
+                return
+            }
+            isIdleBreathingEnabled = false
+            spriteLayer.removeAnimation(forKey: Self.idleBreathingAnimationKey)
+            syncSpriteTransformOnly()
+        }
+    }
+
+    // MARK: - GPU Layer Geometry & Transforms
+
+    private func installIdleBreathingAnimation() {
+        breathingFacingRight = facingRight
+        let baseTransform = makeCurrentTransform()
+        let peakTransform = CATransform3DScale(baseTransform, 0.986, 1.018, 1.0)
+
+        let animation = CABasicAnimation(keyPath: "transform")
+        animation.fromValue = NSValue(caTransform3D: baseTransform)
+        animation.toValue = NSValue(caTransform3D: peakTransform)
+        animation.duration = 1.25
+        animation.autoreverses = true
+        animation.repeatCount = .infinity
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        animation.isRemovedOnCompletion = false
+        spriteLayer.add(animation, forKey: Self.idleBreathingAnimationKey)
+    }
+
+    private func makeCurrentTransform() -> CATransform3D {
+        let flipX: CGFloat = facingRight ? 1.0 : -1.0
+        var transform = CATransform3DIdentity
+        if abs(rotationRadians) > 0.0005 {
+            transform = CATransform3DRotate(transform, rotationRadians, 0, 0, 1)
+        }
+        transform = CATransform3DScale(transform, scaleX * flipX, scaleY, 1.0)
+        return transform
+    }
+
+    private func syncSpriteLayer() {
+        let spriteBounds = currentSpriteBounds()
+        let contentSize = (currentImageSize.width > 0 && currentImageSize.height > 0)
+            ? currentImageSize
+            : CGSize(width: characterSize, height: characterSize)
+        let drawRect = isTopAnchored
+            ? aspectFitTopAnchoredRect(for: contentSize, inside: spriteBounds)
+            : aspectFitBottomAnchoredRect(for: contentSize, inside: spriteBounds)
+
+        // Strict pivot priority: check isTopAnchored FIRST so hanging/notch poses always pivot from top hands!
+        let isMidAirRotation = abs(rotationRadians) > 0.18
+        let anchorPoint: CGPoint
+        let pivotPoint: CGPoint
+        if isTopAnchored {
+            anchorPoint = CGPoint(x: 0.5, y: 1.0)
+            pivotPoint = CGPoint(x: drawRect.midX, y: drawRect.maxY)
+        } else if isMidAirRotation {
+            anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            pivotPoint = CGPoint(x: drawRect.midX, y: drawRect.midY)
+        } else {
+            anchorPoint = CGPoint(x: 0.5, y: 0.0)
+            pivotPoint = CGPoint(x: drawRect.midX, y: drawRect.minY)
+        }
+
+        let transform = makeCurrentTransform()
+        let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.contentsScale = backingScale
+        spriteLayer.anchorPoint = anchorPoint
+        spriteLayer.bounds = CGRect(origin: .zero, size: drawRect.size)
+        spriteLayer.position = CGPoint(x: pivotPoint.x, y: pivotPoint.y + verticalOffset)
+        spriteLayer.transform = transform
+        CATransaction.commit()
+    }
+
+    private func syncSpriteTransformOnly() {
+        let transform = makeCurrentTransform()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.transform = transform
+        CATransaction.commit()
+    }
+
+    private func syncDropHighlightLayers() {
+        let spriteRect = currentSpriteBounds()
+        let outerRect = spriteRect.insetBy(dx: -4, dy: -4)
+        let innerRect = spriteRect.insetBy(dx: -2, dy: -2)
+        let outerPath = CGPath(roundedRect: outerRect, cornerWidth: 14, cornerHeight: 14, transform: nil)
+        let innerPath = CGPath(roundedRect: innerRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropOuterRingLayer.path = outerPath
+        dropInnerRingLayer.path = innerPath
+        dropOuterRingLayer.isHidden = !isDragHoveringContent
+        dropInnerRingLayer.isHidden = !isDragHoveringContent
+        CATransaction.commit()
+    }
+
+    private func currentSpriteBounds() -> CGRect {
         let spriteOriginX = round((bounds.width - characterSize) * 0.5)
         let spriteOriginY = round((bounds.height - characterSize) * 0.5)
-        let spriteBounds = CGRect(
+        return CGRect(
             x: spriteOriginX,
             y: spriteOriginY,
             width: characterSize,
             height: characterSize
         )
-
-        if isDragHoveringContent {
-            drawDropHighlight(around: spriteBounds, in: context)
-        }
-
-        context.imageInterpolation = .none
-        context.shouldAntialias = false
-
-        if let image {
-            let drawRect = isTopAnchored
-                ? aspectFitTopAnchoredRect(for: image.size, inside: spriteBounds)
-                : aspectFitBottomAnchoredRect(for: image.size, inside: spriteBounds)
-            let isMidAirRotation = abs(rotationRadians) > 0.18
-            let pivot: CGPoint
-            if isTopAnchored {
-                pivot = CGPoint(x: drawRect.midX, y: drawRect.maxY)
-            } else if isMidAirRotation {
-                pivot = CGPoint(x: drawRect.midX, y: drawRect.midY)
-            } else {
-                pivot = CGPoint(x: drawRect.midX, y: drawRect.minY)
-            }
-            let flipX: CGFloat = facingRight ? 1.0 : -1.0
-
-            let transform = NSAffineTransform()
-            transform.translateX(by: pivot.x, yBy: pivot.y + verticalOffset)
-            if abs(rotationRadians) > 0.0005 {
-                transform.rotate(byRadians: rotationRadians)
-            }
-            transform.scaleX(by: scaleX * flipX, yBy: scaleY)
-            transform.translateX(by: -pivot.x, yBy: -pivot.y)
-            transform.concat()
-
-            image.draw(
-                in: drawRect,
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1.0,
-                respectFlipped: true,
-                hints: [.interpolation: NSImageInterpolation.none.rawValue]
-            )
-        } else {
-            drawFallbackBadge(in: spriteBounds)
-        }
     }
 
-    private func aspectFitBottomAnchoredRect(for imageSize: NSSize, inside box: CGRect) -> CGRect {
+    private func aspectFitBottomAnchoredRect(for imageSize: CGSize, inside box: CGRect) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0 else { return box }
         let scale = min(box.width / imageSize.width, box.height / imageSize.height)
         let width = round(imageSize.width * scale)
@@ -407,7 +577,7 @@ public final class PetCanvasView: NSView {
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
-    private func aspectFitTopAnchoredRect(for imageSize: NSSize, inside box: CGRect) -> CGRect {
+    private func aspectFitTopAnchoredRect(for imageSize: CGSize, inside box: CGRect) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0 else { return box }
         let scale = min(box.width / imageSize.width, box.height / imageSize.height)
         let width = round(imageSize.width * scale)
@@ -417,42 +587,29 @@ public final class PetCanvasView: NSView {
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
-    private func drawDropHighlight(around spriteRect: CGRect, in context: NSGraphicsContext) {
-        context.saveGraphicsState()
-        context.shouldAntialias = true
+    private static func makeFallbackBadgeImage() -> CGImage? {
+        let size = 64
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
 
-        let outerRect = spriteRect.insetBy(dx: -4, dy: -4)
-        let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: 14, yRadius: 14)
-        NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.28, alpha: 0.25).setStroke()
-        outerPath.lineWidth = 4.5
-        outerPath.stroke()
-
-        let innerRect = spriteRect.insetBy(dx: -2, dy: -2)
-        let innerPath = NSBezierPath(roundedRect: innerRect, xRadius: 12, yRadius: 12)
-        NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.36, alpha: 0.85).setStroke()
-        innerPath.lineWidth = 1.8
-        innerPath.stroke()
-
-        context.restoreGraphicsState()
-    }
-
-    private func drawFallbackBadge(in rect: CGRect) {
-        let inset = rect.insetBy(dx: rect.width * 0.14, dy: rect.height * 0.14)
-        let hat = NSBezierPath(ovalIn: inset)
-        NSColor(calibratedRed: 0.96, green: 0.80, blue: 0.34, alpha: 0.92).setFill()
-        hat.fill()
-        NSColor(calibratedRed: 0.18, green: 0.11, blue: 0.08, alpha: 1.0).setStroke()
-        hat.lineWidth = 2
-        hat.stroke()
-
-        let band = CGRect(
-            x: inset.minX + 3,
-            y: inset.midY - inset.height * 0.08,
-            width: inset.width - 6,
-            height: inset.height * 0.16
-        )
-        NSColor(calibratedRed: 0.82, green: 0.18, blue: 0.18, alpha: 0.95).setFill()
-        NSBezierPath(rect: band).fill()
+        ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
+        let inset = CGRect(x: 10, y: 10, width: 44, height: 44)
+        ctx.setFillColor(CGColor(red: 0.94, green: 0.84, blue: 0.42, alpha: 0.92))
+        ctx.fillEllipse(in: inset)
+        ctx.setStrokeColor(CGColor(red: 0.16, green: 0.13, blue: 0.12, alpha: 1.0))
+        ctx.setLineWidth(2.5)
+        ctx.strokeEllipse(in: inset)
+        return ctx.makeImage()
     }
 
     // MARK: - Tracking Areas & Hover
@@ -488,7 +645,7 @@ public final class PetCanvasView: NSView {
         cancelHoverTracking()
     }
 
-    // MARK: - Mouse Click & Drag (NO Single-Click Action)
+    // MARK: - Mouse Click & Drag (NO Single-Click Action, Safe Standard Mouse Events)
 
     private static func isTrackpadGestureDragEnabled() -> Bool {
         let suites = [
@@ -519,7 +676,7 @@ public final class PetCanvasView: NSView {
         )
         lastDragTarget = bottomCenter
         velocityTracker.record(point: bottomCenter, time: CACurrentMediaTime())
-        // Intentionally do nothing on single mouseDown!
+        // Intentionally do nothing on single mouseDown.
     }
 
     public override func mouseDragged(with event: NSEvent) {
@@ -633,7 +790,7 @@ public final class PetCanvasView: NSView {
         )
     }
 
-    // MARK: - NSDraggingDestination (Drop-to-Clipboard, Zero History)
+    // MARK: - NSDraggingDestination (Drop-to-Clipboard, Zero History, UTType Classified)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard canAcceptDrag(sender.draggingPasteboard) else { return [] }
@@ -657,17 +814,22 @@ public final class PetCanvasView: NSView {
         setDragHovering(false)
 
         let pasteboard = sender.draggingPasteboard
-        guard copyPasteboardPayloadToGeneralClipboard(pasteboard) else {
+        let bypassRemote = NSEvent.modifierFlags.contains(.option)
+        guard let payload = copyPasteboardPayloadToGeneralClipboard(pasteboard, bypassRemote: bypassRemote) else {
             return false
         }
 
-        onContentDroppedToClipboard?()
+        if let onDropPayloadReceived {
+            onDropPayloadReceived(payload)
+        } else {
+            onContentDroppedToClipboard?(payload.kind)
+        }
         return true
     }
 
     private func setDragHovering(_ hovering: Bool) {
         isDragHoveringContent = hovering
-        needsDisplay = true
+        syncDropHighlightLayers()
         onDragHoverChanged?(hovering)
     }
 
@@ -676,23 +838,45 @@ public final class PetCanvasView: NSView {
         return pasteboard.availableType(from: supported) != nil
     }
 
-    private func copyPasteboardPayloadToGeneralClipboard(_ source: NSPasteboard) -> Bool {
-        // 1. File URL drops (images -> TIFF+PNG pixel data; other files -> file URL)
+    private func copyPasteboardPayloadToGeneralClipboard(_ source: NSPasteboard, bypassRemote: Bool) -> DropPayload? {
+        // 1. File URL drops (images -> TIFF+PNG pixel data -> .image; pdf -> .pdf; audio -> .audio; other -> .file)
         let fileURLs = (source.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL]) ?? []
 
         if let firstFileURL = fileURLs.first {
+            let ext = firstFileURL.pathExtension.lowercased()
             if isImageFileURL(firstFileURL), let loadedImage = NSImage(contentsOf: firstFileURL) {
                 if writeImageToGeneralPasteboard(loadedImage) {
-                    return true
+                    return DropPayload(
+                        kind: .image,
+                        fileURL: firstFileURL,
+                        filename: firstFileURL.lastPathComponent,
+                        bypassRemoteActions: bypassRemote
+                    )
                 }
             }
             onBeforePasteboardWrite?()
             let general = NSPasteboard.general
             general.clearContents()
-            return general.writeObjects(fileURLs.map { $0 as NSURL })
+            if general.writeObjects(fileURLs.map { $0 as NSURL }) {
+                let kind: DropContentKind
+                if ext == "pdf" {
+                    kind = .pdf
+                } else if isAudioFileURL(firstFileURL) {
+                    kind = .audio
+                } else {
+                    kind = .file
+                }
+                return DropPayload(
+                    kind: kind,
+                    fileURL: firstFileURL,
+                    filename: firstFileURL.lastPathComponent,
+                    bypassRemoteActions: bypassRemote
+                )
+            }
+            return nil
         }
 
         // 2. Direct raw image data dragged from browser / image apps
@@ -700,7 +884,13 @@ public final class PetCanvasView: NSView {
         let rawTIFF = source.data(forType: .tiff)
         if let imageData = rawPNG ?? rawTIFF, let image = NSImage(data: imageData) {
             if writeImageToGeneralPasteboard(image, rawTIFF: rawTIFF, rawPNG: rawPNG) {
-                return true
+                let uploadPNG = rawPNG ?? encodePNG(from: image, tiffData: rawTIFF)
+                return DropPayload(
+                    kind: .image,
+                    imageData: uploadPNG ?? imageData,
+                    filename: "screenshot.png",
+                    bypassRemoteActions: bypassRemote
+                )
             }
         } else if rawPNG != nil || rawTIFF != nil {
             onBeforePasteboardWrite?()
@@ -712,7 +902,12 @@ public final class PetCanvasView: NSView {
             general.declareTypes(types, owner: nil)
             if let rawTIFF { general.setData(rawTIFF, forType: .tiff) }
             if let rawPNG { general.setData(rawPNG, forType: .png) }
-            return true
+            return DropPayload(
+                kind: .image,
+                imageData: rawPNG ?? rawTIFF,
+                filename: rawPNG != nil ? "screenshot.png" : "screenshot.tiff",
+                bypassRemoteActions: bypassRemote
+            )
         }
 
         // 3. Web / non-file URLs
@@ -725,7 +920,12 @@ public final class PetCanvasView: NSView {
             general.declareTypes([.URL, .string], owner: nil)
             general.setString(url.absoluteString, forType: .URL)
             general.setString(textValue, forType: .string)
-            return true
+            return DropPayload(
+                kind: .url,
+                urlString: url.absoluteString,
+                text: textValue,
+                bypassRemoteActions: bypassRemote
+            )
         }
         if let urlString = source.string(forType: .URL), !urlString.isEmpty {
             let textValue = source.string(forType: .string) ?? urlString
@@ -735,19 +935,68 @@ public final class PetCanvasView: NSView {
             general.declareTypes([.URL, .string], owner: nil)
             general.setString(urlString, forType: .URL)
             general.setString(textValue, forType: .string)
-            return true
+            return DropPayload(
+                kind: .url,
+                urlString: urlString,
+                text: textValue,
+                bypassRemoteActions: bypassRemote
+            )
         }
 
-        // 4. Plain text drops
+        // 4. Plain text (classify http/https links as .url, otherwise .text)
         if let text = source.string(forType: .string) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isWebURL: Bool = {
+                guard let parsed = URL(string: trimmed),
+                      let scheme = parsed.scheme?.lowercased(),
+                      (scheme == "http" || scheme == "https"),
+                      parsed.host != nil else {
+                    return false
+                }
+                return true
+            }()
+
             onBeforePasteboardWrite?()
             let general = NSPasteboard.general
             general.clearContents()
-            general.declareTypes([.string], owner: nil)
-            return general.setString(text, forType: .string)
+            if isWebURL {
+                general.declareTypes([.URL, .string], owner: nil)
+                general.setString(trimmed, forType: .URL)
+                _ = general.setString(text, forType: .string)
+                return DropPayload(
+                    kind: .url,
+                    urlString: trimmed,
+                    text: text,
+                    bypassRemoteActions: bypassRemote
+                )
+            } else {
+                general.declareTypes([.string], owner: nil)
+                if general.setString(text, forType: .string) {
+                    return DropPayload(
+                        kind: .text,
+                        text: text,
+                        bypassRemoteActions: bypassRemote
+                    )
+                }
+                return nil
+            }
         }
 
-        return false
+        // 5. Generic pasteboard fallback if any supported type data exists
+        if let firstType = source.types?.first, let data = source.data(forType: firstType) {
+            onBeforePasteboardWrite?()
+            let general = NSPasteboard.general
+            general.clearContents()
+            general.declareTypes([firstType], owner: nil)
+            if general.setData(data, forType: firstType) {
+                return DropPayload(
+                    kind: .generic,
+                    bypassRemoteActions: bypassRemote
+                )
+            }
+        }
+
+        return nil
     }
 
     private func isImageFileURL(_ url: URL) -> Bool {
@@ -756,6 +1005,17 @@ public final class PetCanvasView: NSView {
             return true
         }
         if let utType = UTType(filenameExtension: ext), utType.conforms(to: .image) {
+            return true
+        }
+        return false
+    }
+
+    private func isAudioFileURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if Self.audioExtensions.contains(ext) {
+            return true
+        }
+        if let utType = UTType(filenameExtension: ext), utType.conforms(to: .audio) {
             return true
         }
         return false

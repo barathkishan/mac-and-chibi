@@ -32,8 +32,10 @@ let package = Package(
             exclude: ["Core", "App"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("CoreMediaIO"),
                 .linkedFramework("Network"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("QuartzCore"),

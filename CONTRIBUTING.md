@@ -14,7 +14,8 @@ A `Makefile` wraps all build, test, verification, and packaging flows:
 ```bash
 make build      # Debug SwiftPM build
 make test       # Run XCTest unit suite
-make verify     # Run tests, Info.plist/AppIcon checks, and architecture guardrails
+make validate-pack  # Validate bundled CharacterPack assets & manifests
+make verify         # Run tests, pack validator, Python checks, and guardrails
 make app        # Build & ad-hoc sign "dist/Mac & Chibi.app"
 make dmg        # Build signed .app, compressed .dmg installer, and .sha256 checksum
 make install    # Build & install "Mac & Chibi.app" into /Applications
@@ -26,7 +27,7 @@ make install    # Build & install "Mac & Chibi.app" into /Applications
 
 Every change **must** pass `make verify`:
 
-1. **Strict 3-Layer Decoupling:** `Sources/Perception` and `Sources/Brain` MUST remain completely character-agnostic (zero references to specific characters, props, or character abilities).
+1. **Strict Character Isolation:** `Sources/Core/`, `Sources/Perception/`, `Sources/Brain/`, `Sources/CharacterKit/`, `Sources/DropActions/`, `Sources/Overlay/`, `Sources/MenuBar/`, and `Sources/Settings/` MUST remain 100% character-agnostic (zero references to specific characters, props, or character-exclusive abilities).
 2. **Zero Manual Behavior Modes:** Do NOT add manual mode switches (e.g., "Chase Mode") to the Menu Bar. Autonomy belongs in `UtilityCompanionBrain`.
 3. **Zero Single-Click Interruption:** Single-clicking the companion must do nothing and must never steal window focus.
 4. **100% Silent:** Zero audio playback APIs (`AVAudio*`, `NSSound`, `AudioServicesPlay*`). Express everything visually + via optional comic bubbles.
@@ -39,12 +40,11 @@ Every change **must** pass `make verify`:
 Mac & Chibi is designed so adding a new character never touches `Perception` or `Brain`:
 
 1. Create `Resources/Characters/<id>/`:
-   - `manifest.json` (`id`, `displayName`, `traversalStyle`: `rubberSlingshot` | `dashJump` | `floatGlide`, `personalityWeights`, `menuBarIconName`).
+   - `manifest.json` (`formatVersion: 2`, `id`, `displayName`, `author`, `tagline`, `traversalStyle`: `elasticTether` | `dashJump` | `floatGlide`, `motionProfile`, `abilityProfile`, `personalityWeights`, `menuBarIconName`).
    - `bubbles.json` (keyed map of reaction arrays; see Luffy's `bubbles.json` for all keys).
-   - Menu bar template/color icon PNG (`64x64`) + normalized `256x256` transparent PNG sprites in `sprites/` covering `CharacterSpriteID.allCases`.
-2. Add a Swift implementation under `Sources/Characters/<DisplayName>/` conforming to `CharacterPack` in `MacAndChibiCore`.
-3. Register the pack in `Sources/App/AppDelegate.swift` (`CharacterRegistry(packs: [...])`).
-4. Add `CharacterPackTests` verifying every `CompanionIntent` maps to valid sprites and bubble keys.
+   - Menu bar template/color icon PNG (`64x64`) + normalized `256x256` transparent PNG sprites in `sprites/` covering `PoseID.allCases` (or `PoseID.minimalRequiredPoses` for partial packs).
+2. Drop the folder as `*.chibipack` into `~/Library/Application Support/MacAndChibi/CharacterPacks/` (no Swift code required!), OR add a Swift pack conforming to `CharacterPack` in `Sources/Characters/<DisplayName>/` and register it in `Sources/App/AppDelegate.swift`.
+3. Validate with `swiftc -O scripts/validate_pack.swift -o /tmp/vp && /tmp/vp --pack <path> && rm -f /tmp/vp` (or `make validate-pack`).
 
 ## Pull Request Checklist
 

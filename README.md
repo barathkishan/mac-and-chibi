@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/barathkishan/mac-and-chibi/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-blue.svg" alt="Release v1.0.0"></a>
+  <a href="https://github.com/barathkishan/mac-and-chibi/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0-blue.svg" alt="Release v2.0.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B-000000.svg?logo=apple" alt="macOS 14+">
   <img src="https://img.shields.io/badge/Swift-5.10%2B-FA7343.svg?logo=swift&logoColor=white" alt="Swift 5.10+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
@@ -26,16 +26,26 @@ Unlike scripted desktop widgets cluttered with manual mode toggles, Mac & Chibi 
 
 ## Highlights
 
-- **Calm, Distraction-Respectful Autonomy:** Drives behavior organically through internal drives, cooldown memory, shifting moods, and priority interrupts—quietly resting or strolling while you actively work, and springing to life during breaks. Zero manual behavior modes.
-- **28 Smart Mac Reactions (`S1`–`S6`, `S8`–`S29`):** Reacts to low/critical battery on the menu bar, 100% charge, sustained CPU load/thermals, Wi-Fi drops, Caps Lock yelling, Universal Clipboard syncs, Downloads, Trash cleanup, screenshots, Spotlight/Raycast searches, Bluetooth audio, wake-ups, and music playback.
-- **Elastic Rubber Physics & Desktop Parkour:** Grab and fling Luffy (including 3-finger trackpad flick release), watch him climb screen edges flush to the bezel, peek upside-down from the MacBook notch, swing from the menu bar, patrol window rooftops, ride dragged windows (or get flung off if shaken), and hop across multi-monitor setups.
-- **Zero Interruption Guarantee:**
-  - Single-clicking does nothing and never steals active window focus.
-  - Auto-flees off-screen when full-screen apps/videos start (including YouTube/Safari/Chrome/Brave) and peeks back on exit.
-  - Auto-hides instantly during screen sharing or screen recording.
-- **Drop-to-Clipboard (Zero History):** Drag any image, screenshot, text snippet, URL, or file onto Luffy to copy it directly to the macOS pasteboard.
-- **100% Silent & Live-Editable Comic Bubbles:** Zero sound effects; customize phrases anytime via the Straw Hat menu bar item.
-- **Configurable Retina Clarity:** Adjust sprite size (`48pt`–`128pt`, default `68pt`) with crisp nearest-neighbor pixel scaling and adaptive FPS (`60 / 15 / 4 Hz`).
+- **Ultra-Light Native Performance:** Measured idle footprint of **`0.0%–0.2%` CPU**, **`0.0–0.2` energy impact**, **`3` idle wakeups**, and **`17–18 MB` RAM** (down from `3.0%–7.4%` CPU and `86,360+` wakeups in v1.0.0) using GPU `CALayer` compositing, `CADisplayLink` Idle Sleep, shared IPC brokers, and event-driven sensors.
+- **Calm, Distraction-Respectful Autonomy + Rhythm Memory:** Internal drives, hidden vitality/stamina metabolism, cooldown memory, and multi-week **Rhythm Memory** that learns your deep-focus hours automatically, notices late-night streaks, and celebrates surviving 3-hour marathons. Zero manual behavior modes.
+- **35 Smart Mac Behaviors (`S1`–`S6`, `S8`–`S36`):** Battery/CPU/thermal/Wi-Fi/Caps Lock/Spotlight/Universal Clipboard/Downloads/Trash/Screenshots/music, plus camera/mic call quiet mode (`S30`), Focus/DND & Low Power Mode (`S31`), universal media (`S32`), rising auto-hide Dock (`S33`), Spaces swipe wind brace (`S34`), dev build watcher (`S35`), and app-context categories (`S36`).
+- **Biomechanical Wall Climbing v2 & Elastic Physics:** 68 normalized Luffy sprites with alternating 4-beat reach/pull climbing, wall sliding, ledge vaulting, 3-finger trackpad throw physics, upside-down MacBook notch peeking, window rooftop patrol, drag-riding & shake-off, and negative-coordinate multi-monitor traversal.
+- **Smart Drop-to-Transform / Drop-to-Do (Optional LAN Worker):** Keep instant zero-history Drop-to-Clipboard offline, or pair your Windows/PC Python worker (`server/drop-to-do/`) over Wi-Fi for automatic PDF renaming (`2403.01234.pdf` → `Author - Title.pdf`), Ollama Vision table/equation/code OCR, Speaches Whisper audio transcription, and URL Markdown digests—silently falling back to plain copy during **Gaming Mode** or when holding `⌥ Option`.
+- **Ambient Webhook Face for Builds & AI Agents:** Optional local/LAN HTTP webhook listener (`8788`, `/v1/notify`) lets terminals, Git hooks (`scripts/chibi-notify.sh`), and Windows agents (`server/drop-to-do/notify_mac.py`) trigger Gear 5 celebrations, crash jaw-drops, or corner agent alerts with custom bubbles.
+- **Dual-Machine "Haki" Sensing & Live AI Bubbles:** Polls optional Windows worker `/health` to mirror sustained GPU jobs with Gear 2 + steam on your Mac, waves when **Gaming Mode** starts, and optionally pre-warms fresh 3–6 word in-character one-liners from Ollama (falling back cleanly to static `bubbles.json` while gaming).
+- **Native 4-Tab Settings (`⌘,`) & Auto-Adapting Dark/Light Bubbles:** Minimal lazy-allocated SwiftUI Settings window (0 MB when closed) for Companion, Bubbles, Drop-to-Do/Webhooks, and Quiet & Privacy.
+- **Zero Interruption Guarantee:** Single-clicking does nothing; auto-flees during full-screen apps/videos; auto-hides instantly during screen sharing/recording; 100% silent.
+
+---
+
+## Live Performance Benchmark (Apple Silicon, Idle Sleep)
+
+| Metric | v1.0.0 | v2.0.0 | Improvement |
+| --- | --- | --- | --- |
+| **Idle CPU** | `3.0% – 7.4%` | **`0.0% – 0.2%`** | **~30×–70× lower** |
+| **Energy Impact** | `3.3 – 7.8` | **`0.0 – 0.2`** | **~30× lower** |
+| **Idle Wakeups** | `86,360+` | **`3`** | **99.996% reduction** |
+| **Memory (RSS)** | `33 – 42 MB` | **`17 – 18 MB`** | **>50% smaller** |
 
 ---
 
@@ -47,7 +57,7 @@ Unlike scripted desktop widgets cluttered with manual mode toggles, Mac & Chibi 
 2. Open the DMG and drag **`Mac & Chibi.app`** into **`Applications`**.
 3. Launch **`Mac & Chibi`** from Applications or Spotlight—look for the Straw Hat icon in your menu bar.
 
-> **First-Launch Gatekeeper Note:** v1.0.0 is ad-hoc signed rather than Apple Developer notarized. On first launch, either **Right-click `Mac & Chibi.app` → Open**, or run:
+> **First-Launch Gatekeeper Note:** v2.0.0 is ad-hoc signed rather than Apple Developer notarized. On first launch, either **Right-click `Mac & Chibi.app` → Open**, or run:
 > ```bash
 > xattr -cr "/Applications/Mac & Chibi.app" && open "/Applications/Mac & Chibi.app"
 > ```
@@ -90,14 +100,17 @@ flowchart LR
 
 | Module / Path | Responsibility |
 | --- | --- |
-| [`Sources/Core/`](Sources/Core) | Protocol & value-type contract (`WorldState`, `CompanionIntent`, `CharacterPack`, `CompanionBrain`) |
-| [`Sources/Perception/`](Sources/Perception) | 8 macOS sensors + Z-order window occlusion + multi-display geometry (`MacPerceptionEngine`) |
-| [`Sources/Brain/`](Sources/Brain) | Character-agnostic utility scorer, priority interrupts, drives, and cooldowns (`UtilityCompanionBrain`) |
-| [`Sources/CharacterKit/`](Sources/CharacterKit) | Pluggable pack registry, manifest loader, live-reloading JSON bubbles (`CharacterRegistry`, `BubbleConfigStore`) |
-| [`Sources/Characters/Luffy/`](Sources/Characters/Luffy) | Monkey D. Luffy `CharacterPack` mapping 60 normalized sprites (`Resources/Characters/luffy/`) |
-| [`Sources/Overlay/`](Sources/Overlay) | 60/15/4 Hz physics, rubber slingshot effects, ground shadow, bubbles, drop-to-clipboard (`PhysicsEngine`) |
-| [`Sources/MenuBar/`](Sources/MenuBar) | Minimal Straw Hat status item: size slider, Character selector, bubble editor/reset, visibility, login, quit |
-| [`Tests/MacAndChibiTests/`](Tests/MacAndChibiTests) | XCTest coverage for Brain, CharacterKit, Physics/Occlusion, AppIcon, and Info.plist |
+| [`Sources/Core/`](Sources/Core) | Protocol & value-type contract (`WorldState`, `CompanionIntent`, `PoseID`, `CharacterPack`, `CompanionBrain`, `VitalitySnapshot`) |
+| [`Sources/Perception/`](Sources/Perception) | Shared IPC brokers (`WindowSnapshotBroker`, `HIDSystemMonitor`), macOS sensors (`S1`–`S36`), `WebhookEventSensor`, and `RemoteServerSensor` |
+| [`Sources/Brain/`](Sources/Brain) | Character-agnostic utility brain, 6-tier interrupt stack, `VitalitySystem`, and multi-week `BrainMemoryStore` Rhythm Memory |
+| [`Sources/CharacterKit/`](Sources/CharacterKit) | Pluggable pack registry, external `*.chibipack` loader, `BubbleConfigStore`, and `LocalAIBubbleProvider` |
+| [`Sources/Characters/Luffy/`](Sources/Characters/Luffy) | Monkey D. Luffy `CharacterPack` + isolated `LuffyRubberArmRenderer` mapping 68 normalized sprites (`Resources/Characters/luffy/`) |
+| [`Sources/DropActions/`](Sources/DropActions) | Optional LAN Drop-to-Do / Drop-to-Transform client with safe in-place rename & Gaming Mode fallback |
+| [`Sources/Overlay/`](Sources/Overlay) | GPU `CALayer` rendering, modular physics solvers, 4-beat wall climbing, `LayoutMetrics`, and Dark/Light comic bubbles |
+| [`Sources/Settings/`](Sources/Settings) | Lazy-allocated native 4-tab macOS SwiftUI Settings window (`⌘,`, 0 MB when closed) |
+| [`Sources/MenuBar/`](Sources/MenuBar) | Minimal Straw Hat status item: size slider, Character submenu, Settings…, bubble editor/reset, visibility, login, quit |
+| [`server/drop-to-do/`](server/drop-to-do) | Optional Windows/PC Python FastAPI worker (Ollama Vision, Speaches, PDF rename, GPU/Gaming Mode, live bubbles, `notify_mac.py`) |
+| [`Tests/MacAndChibiTests/`](Tests/MacAndChibiTests) | 62 XCTest unit tests covering Brain, Rhythm Memory, Vitality, Webhooks, Remote Server, DropActions, CharacterKit, Physics, and Layout |
 
 ---
 
